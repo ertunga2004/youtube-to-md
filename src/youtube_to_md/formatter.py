@@ -1,0 +1,421 @@
+"""UTF-8 Markdown knowledge note and cross-video synthesis formatter."""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from youtube_to_md.transcript import TranscriptSegment, VideoData
+
+if TYPE_CHECKING:
+    from youtube_to_md.analyzer import AnalysisResult
+    from youtube_to_md.frames import ExtractedFrame
+
+_STOPWORDS = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "that",
+        "this",
+        "with",
+        "from",
+        "your",
+        "are",
+        "was",
+        "were",
+        "have",
+        "has",
+        "had",
+        "not",
+        "but",
+        "you",
+        "all",
+        "can",
+        "her",
+        "his",
+        "its",
+        "our",
+        "out",
+        "one",
+        "two",
+        "use",
+        "how",
+        "why",
+        "what",
+        "when",
+        "where",
+        "which",
+        "into",
+        "more",
+        "will",
+        "about",
+        "than",
+        "then",
+        "them",
+        "they",
+        "their",
+        "bir",
+        "ve",
+        "ile",
+        "bu",
+        "şu",
+        "ama",
+        "fakat",
+        "veya",
+        "ancak",
+        "için",
+        "icin",
+        "olan",
+        "gibi",
+        "daha",
+        "çok",
+        "cok",
+        "var",
+        "yok",
+        "ben",
+        "sen",
+        "biz",
+        "siz",
+        "onlar",
+        "ise",
+        "nasıl",
+        "neden",
+        "niçin",
+    }
+)
+
+
+@dataclass(frozen=True)
+class FailedVideo:
+    """Represents a video that failed during processing."""
+
+    raw_input: str
+    video_id: str | None
+    error: str
+
+
+def format_timestamp(seconds: float) -> str:
+    """Format seconds as MM:SS or HH:MM:SS."""
+    total = max(0, int(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+
+def timestamp_link(video_id: str, seconds: float) -> str:
+    """Return a clickable Markdown timestamp link."""
+    secs_int = max(0, int(seconds))
+    label = format_timestamp(secs_int)
+    return f"[{label}](https://www.youtube.com/watch?v={video_id}&t={secs_int}s)"
+
+
+def slugify_ascii(text: str, max_len: int = 48) -> str:
+    """Convert text to an ASCII hyphenated slug."""
+    lowered = text.lower()
+    cleaned = re.sub(r"[^a-z0-9]+", "-", lowered).strip("-")
+    if not cleaned:
+        return "video"
+    return cleaned[:max_len].rstrip("-") or "video"
+
+
+def note_filename(video: VideoData) -> str:
+    """Return deterministic ASCII filename for a video note."""
+    return f"{video.video_id}-{slugify_ascii(video.title)}.md"
+
+
+def _tokenize(text: str) -> list[str]:
+    """Tokenize text into lowercase Unicode words (3+ chars), excluding stopwords/digits."""
+    return [
+        token
+        for token in re.findall(r"[^\W\d_]{3,}", text.casefold())
+        if token not in _STOPWORDS and not token.isdigit()
+    ]
+
+
+def extract_keywords(videos: list[VideoData], top_n: int = 8) -> list[str]:
+    """Extract top recurring keywords across one or more videos."""
+    counts: Counter[str] = Counter()
+    for video in videos:
+        for seg in video.segments:
+            counts.update(_tokenize(seg.text))
+    return [word for word, _ in counts.most_common(top_n)]
+
+
+def _concise_claim(text: str, max_len: int = 220) -> str:
+    """Return a concise verbatim excerpt of a transcript segment."""
+    cleaned = " ".join(text.split())
+    if len(cleaned) <= max_len:
+        return cleaned
+    return cleaned[: max_len - 3].rstrip() + "..."
+
+
+_INTERMISSION_PHRASES = (
+    "ara verelim",
+    "take a short break",
+)
+
+
+def _is_intermission(text: str) -> bool:
+    """Return True if text is a clear intermission announcement."""
+    lowered = text.casefold()
+    return any(phrase in lowered for phrase in _INTERMISSION_PHRASES)
+
+
+def _extract_knowledge_sections(
+    video: VideoData, max_topics: int = 4, claims_per_topic: int = 2
+) -> list[tuple[str, list[TranscriptSegment]]]:
+    """Group representative segments across the timeline without inventing claims."""
+    candidate_segments = [seg for seg in video.segments if not _is_intermission(seg.text)]
+    if not candidate_segments:
+        return []
+
+    keywords = extract_keywords([video], top_n=max(max_topics * 6, 24))
+    sections: list[tuple[str, list[TranscriptSegment]]] = []
+    used_indices: set[int] = set()
+
+    for kw in keywords:
+        if len(sections) >= max_topics:
+            break
+        matched: list[TranscriptSegment] = []
+        for idx, seg in enumerate(candidate_segments):
+            if idx in used_indices:
+                continue
+            if kw in _tokenize(seg.text):
+                matched.append(seg)
+                used_indices.add(idx)
+                if len(matched) >= claims_per_topic:
+                    break
+        if matched:
+            sections.append((kw, matched))
+
+    if not sections:
+        sample_indices = sorted({0, len(candidate_segments) // 2, len(candidate_segments) - 1})
+        sections.append(("Overview", [candidate_segments[i] for i in sample_indices]))
+
+    return sections
+
+
+def render_video_note(
+    video: VideoData,
+    mode: str = "knowledge",
+    analysis: "AnalysisResult | None" = None,
+    frames: "list[ExtractedFrame] | None" = None,
+) -> str:
+    """Render a single video's structured UTF-8 Markdown note."""
+    generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    duration_str = (
+        format_timestamp(video.duration_seconds) if video.duration_seconds > 0.0 else "Unknown"
+    )
+    keywords = extract_keywords([video], top_n=6)
+    safe_title = video.title.replace('"', '\\"')
+    safe_channel = video.channel.replace('"', '\\"')
+
+    lines: list[str] = [
+        "---",
+        f'title: "{safe_title}"',
+        f'url: "{video.canonical_url}"',
+        f'video_id: "{video.video_id}"',
+        f'channel: "{safe_channel}"',
+        f'duration: "{duration_str}"',
+        f'mode: "{mode}"',
+        f'transcript_status: "{video.transcript_status}"',
+        f'source_kind: "{video.source_kind}"',
+    ]
+    if analysis and analysis.model_used:
+        lines.append(f'llm_model: "{analysis.model_used}"')
+    lines.extend(
+        [
+            f'generated_at: "{generated_at}"',
+            "---",
+            "",
+            f"# {video.title}",
+            "",
+            f"- **Source:** {video.canonical_url}",
+            f"- **Channel:** {video.channel}",
+            f"- **Duration:** {duration_str}",
+            f"- **Transcript Status:** {video.transcript_status} (`{video.source_kind}`)",
+            "",
+            "## Key Themes",
+            "",
+        ]
+    )
+
+    if keywords:
+        lines.append(", ".join(f"`{kw}`" for kw in keywords))
+    else:
+        lines.append("_No recurring keywords extracted._")
+
+    if video.chapters:
+        lines.extend(["", "## Chapters", ""])
+        for ch in video.chapters:
+            ch_link = timestamp_link(video.video_id, ch.start_seconds)
+            lines.append(f"- {ch_link} {ch.title}")
+
+    if mode == "transcript":
+        lines.extend(["", "## Timestamped Transcript", ""])
+        if video.segments:
+            for seg in video.segments:
+                link = timestamp_link(video.video_id, seg.start_seconds)
+                lines.append(f"- {link} {seg.text}")
+        else:
+            lines.append("_No transcript segments available._")
+    elif analysis is not None and analysis.markdown_body:
+        heading = "## Visual & Code Analysis" if mode == "visual-code" else "## Multimodal Knowledge Analysis"
+        lines.extend(["", heading, "", analysis.markdown_body])
+    else:
+        lines.extend(["", "## Knowledge Sections", ""])
+        sections = _extract_knowledge_sections(video)
+        if sections:
+            for topic, segs in sections:
+                lines.append(f"### Topic: `{topic}`")
+                lines.append("")
+                for seg in segs:
+                    link = timestamp_link(video.video_id, seg.start_seconds)
+                    lines.append(f"- {link} {_concise_claim(seg.text)}")
+                lines.append("")
+        else:
+            lines.append("_No transcript segments available._")
+
+    if frames:
+        lines.extend(["", "## Key Visual Frames", ""])
+        for frame in frames:
+            ts_link = timestamp_link(video.video_id, frame.timestamp_seconds)
+            ts_label = format_timestamp(frame.timestamp_seconds)
+            lines.append(f"### {ts_link} — {frame.caption}")
+            lines.append("")
+            lines.append(f"![{ts_label} - {frame.caption}]({frame.relative_path})")
+            lines.append("")
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def render_cross_video_note(
+    videos: list[VideoData],
+    failures: list[FailedVideo],
+    note_paths: dict[str, Path],
+    gemini_synthesis: str | None = None,
+) -> str:
+    """Render a cross-video synthesis note with verified multi-video citations."""
+    generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # Map each token -> {video_id: first matching TranscriptSegment}
+    topic_evidence: dict[str, dict[str, TranscriptSegment]] = {}
+    for video in videos:
+        for seg in video.segments:
+            for token in set(_tokenize(seg.text)):
+                per_video = topic_evidence.setdefault(token, {})
+                if video.video_id not in per_video:
+                    per_video[video.video_id] = seg
+
+    shared_topics = [
+        (topic, ev)
+        for topic, ev in sorted(
+            topic_evidence.items(),
+            key=lambda item: (-len(item[1]), item[0]),
+        )
+        if len(ev) >= 2
+    ][:8]
+
+    individual_topics = [
+        (topic, ev)
+        for topic, ev in sorted(
+            topic_evidence.items(),
+            key=lambda item: item[0],
+        )
+        if len(ev) == 1
+    ][:8]
+
+    video_by_id = {v.video_id: v for v in videos}
+
+    lines: list[str] = [
+        "---",
+        'title: "Cross-Video Knowledge Synthesis"',
+        f"processed_count: {len(videos)}",
+        f"failed_count: {len(failures)}",
+        f'generated_at: "{generated_at}"',
+        "---",
+        "",
+        "# Cross-Video Knowledge Synthesis",
+        "",
+        f"- **Processed Videos:** {len(videos)}",
+        f"- **Failed Videos:** {len(failures)}",
+        "",
+    ]
+
+    if len(videos) == 1:
+        lines.extend(
+            [
+                "> [!NOTE] Limited coverage: only 1 video succeeded; cross-video shared topics require at least 2 distinct videos.",
+                "",
+            ]
+        )
+
+    if gemini_synthesis:
+        lines.extend(["## Semantic Cross-Video Synthesis", "", gemini_synthesis, ""])
+
+    lines.extend(["## Shared Topics", ""])
+    if len(videos) < 2:
+        lines.append("_Insufficient evidence: fewer than 2 videos succeeded._")
+    elif shared_topics:
+        for topic, ev in shared_topics:
+            lines.append(f"### `{topic}`")
+            lines.append("")
+            for vid, seg in ev.items():
+                v = video_by_id[vid]
+                rel_name = note_paths[vid].name
+                ts = timestamp_link(vid, seg.start_seconds)
+                lines.append(f'- [{v.title}]({rel_name}) — {ts} "{_concise_claim(seg.text, 140)}"')
+            lines.append("")
+    else:
+        lines.append("_Insufficient evidence: no shared topic appeared in at least two distinct videos._")
+
+    lines.extend(["", "## Individual Topics", ""])
+    if individual_topics:
+        for topic, ev in individual_topics:
+            vid, seg = next(iter(ev.items()))
+            v = video_by_id[vid]
+            rel_name = note_paths[vid].name
+            ts = timestamp_link(vid, seg.start_seconds)
+            lines.append(
+                f'- `{topic}` — [{v.title}]({rel_name}) {ts} "{_concise_claim(seg.text, 120)}"'
+            )
+    else:
+        lines.append("_No individual topics extracted._")
+
+    lines.extend(["", "## Processed Videos", ""])
+    if videos:
+        for video in videos:
+            rel_name = note_paths[video.video_id].name
+            first_ts = (
+                timestamp_link(video.video_id, video.segments[0].start_seconds)
+                if video.segments
+                else "[00:00]"
+            )
+            dur = (
+                format_timestamp(video.duration_seconds)
+                if video.duration_seconds > 0.0
+                else "Unknown"
+            )
+            lines.append(
+                f"- [{video.title}]({rel_name}) — {video.channel} "
+                f"({dur}) · Start: {first_ts}"
+            )
+    else:
+        lines.append("_No videos were successfully processed._")
+
+    if failures:
+        lines.extend(["", "## Failed Videos", ""])
+        for fail in failures:
+            vid_label = fail.video_id or "unknown"
+            lines.append(f"- `{fail.raw_input}` (id: `{vid_label}`): {fail.error}")
+
+    lines.append("")
+    return "\n".join(lines)

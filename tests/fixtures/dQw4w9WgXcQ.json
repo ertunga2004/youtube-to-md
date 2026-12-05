@@ -1,0 +1,22 @@
+{
+  "title": "Python Packaging and CLI Design",
+  "channel": "DevNotes",
+  "duration_seconds": 185,
+  "segments": [
+    {
+      "start": 0.0,
+      "duration": 15.0,
+      "text": "Welcome to Python packaging with pyproject.toml and src layout."
+    },
+    {
+      "start": 65.0,
+      "duration": 20.0,
+      "text": "Using deterministic fixtures makes CLI testing fast and offline."
+    },
+    {
+      "start": 130.0,
+      "duration": 18.0,
+      "text": "Always format timestamps as clickable YouTube deep links."
+    }
+  ]
+}

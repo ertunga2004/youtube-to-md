@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "youtube-to-md"
+version = "0.1.0"
+description = "Convert public YouTube videos into structured UTF-8 Markdown knowledge notes with clickable timestamps."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "youtube-transcript-api>=1.2.6",
+]
+
+[project.optional-dependencies]
+ai = [
+    "google-genai>=1.0.0",
+]
+media = [
+    "yt-dlp>=2025.0.0",
+    "markitdown[youtube-transcription]>=0.1.0",
+]
+whisper = [
+    "faster-whisper>=1.1.0",
+]
+all = [
+    "google-genai>=1.0.0",
+    "yt-dlp>=2025.0.0",
+    "markitdown[youtube-transcription]>=0.1.0",
+    "faster-whisper>=1.1.0",
+]
+
+[project.scripts]
+yt2md = "youtube_to_md.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,148 @@
+"""Video frame extraction via yt-dlp + ffmpeg for visual Markdown notes."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+from youtube_to_md.analyzer import KeyframeHint
+from youtube_to_md.metadata import _find_yt_dlp_cmd
+from youtube_to_md.transcript import VideoData
+
+
+@dataclass(frozen=True)
+class ExtractedFrame:
+    """Represents a saved PNG frame linked from Markdown."""
+
+    timestamp_seconds: float
+    caption: str
+    relative_path: str
+
+
+def _frame_filename(seconds: float) -> str:
+    total = max(0, int(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours:02d}_{minutes:02d}_{secs:02d}.png"
+    return f"{minutes:02d}_{secs:02d}.png"
+
+
+def select_target_keyframes(
+    video: VideoData,
+    hints: list[KeyframeHint] | None = None,
+    max_frames: int = 5,
+) -> list[KeyframeHint]:
+    """Choose up to max_frames timestamps from Gemini hints, chapters, or timeline."""
+    if hints:
+        return hints[:max_frames]
+
+    if video.chapters:
+        return [
+            KeyframeHint(timestamp_seconds=ch.start_seconds, caption=ch.title)
+            for ch in video.chapters[:max_frames]
+        ]
+
+    duration = video.duration_seconds
+    if duration <= 0.0 and video.segments:
+        last = video.segments[-1]
+        duration = last.start_seconds + last.duration_seconds
+
+    if duration <= 0.0:
+        return [KeyframeHint(timestamp_seconds=0.0, caption="Opening frame")]
+
+    count = min(max_frames, 4)
+    step = duration / (count + 1)
+    return [
+        KeyframeHint(timestamp_seconds=round(step * (i + 1), 1), caption=f"Key moment {i + 1}")
+        for i in range(count)
+    ]
+
+
+def extract_video_frames(
+    video: VideoData,
+    out_dir: Path,
+    hints: list[KeyframeHint] | None = None,
+    max_frames: int = 5,
+) -> list[ExtractedFrame]:
+    """Download video temporarily and extract PNG frames at key timestamps via ffmpeg."""
+    ffmpeg_exe = shutil.which("ffmpeg")
+    cmd_prefix = _find_yt_dlp_cmd()
+    if not ffmpeg_exe or cmd_prefix is None:
+        return []
+
+    targets = select_target_keyframes(video, hints=hints, max_frames=max_frames)
+    if not targets:
+        return []
+
+    assets_dir = out_dir / "assets" / video.video_id
+    assets_dir.mkdir(parents=True, exist_ok=True)
+
+    extracted: list[ExtractedFrame] = []
+    with tempfile.TemporaryDirectory(prefix="yt2md_video_") as tmp:
+        tmp_path = Path(tmp)
+        out_template = str(tmp_path / "%(id)s.%(ext)s")
+        dl_cmd = [
+            *cmd_prefix,
+            "-f",
+            "bestvideo[height<=720][ext=mp4]/best[height<=720]/best",
+            "--no-playlist",
+            "--no-warnings",
+            "-o",
+            out_template,
+            video.canonical_url,
+        ]
+        dl_proc = subprocess.run(
+            dl_cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=300,
+            check=False,
+        )
+        if dl_proc.returncode != 0:
+            return []
+
+        video_files = [p for p in tmp_path.iterdir() if p.is_file()]
+        if not video_files:
+            return []
+        local_video = video_files[0]
+
+        for hint in targets:
+            fname = _frame_filename(hint.timestamp_seconds)
+            dest = assets_dir / fname
+            ff_cmd = [
+                ffmpeg_exe,
+                "-y",
+                "-ss",
+                f"{max(0.0, hint.timestamp_seconds):.2f}",
+                "-i",
+                str(local_video),
+                "-frames:v",
+                "1",
+                "-q:v",
+                "2",
+                str(dest),
+            ]
+            ff_proc = subprocess.run(
+                ff_cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=60,
+                check=False,
+            )
+            if ff_proc.returncode == 0 and dest.exists() and dest.stat().st_size > 0:
+                rel = f"assets/{video.video_id}/{fname}"
+                extracted.append(
+                    ExtractedFrame(
+                        timestamp_seconds=hint.timestamp_seconds,
+                        caption=hint.caption,
+                        relative_path=rel,
+                    )
+                )
+
+    return extracted

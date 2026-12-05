@@ -1,0 +1,17 @@
+{
+  "title": "Structured Knowledge Notes in Markdown",
+  "channel": "KnowledgeOps",
+  "duration_seconds": 140,
+  "segments": [
+    {
+      "start": 10.0,
+      "duration": 14.0,
+      "text": "Markdown knowledge notes benefit from YAML frontmatter and clear headings."
+    },
+    {
+      "start": 75.0,
+      "duration": 22.0,
+      "text": "Cross-video synthesis connects recurring themes across multiple Python talks."
+    }
+  ]
+}
