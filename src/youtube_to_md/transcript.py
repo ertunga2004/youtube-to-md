@@ -199,6 +199,7 @@ def fetch_transcript_with_fallback(
     backend: str = "auto",
     whisper_model: str = "small",
     languages: Sequence[str] = ("tr", "en"),
+    whisper_language: str | None = None,
     cache: "LocalCache | None" = None,
 ) -> VideoData:
     """Retrieve transcript using cache and configured backend chain (yt-api -> markitdown -> whisper)."""
@@ -259,6 +260,7 @@ def fetch_transcript_with_fallback(
                 segments, source_kind = fetch_audio_transcript(
                     canonical_url,
                     whisper_model=whisper_model,
+                    language=whisper_language,
                 )
                 break
         except TranscriptFetchError as exc:

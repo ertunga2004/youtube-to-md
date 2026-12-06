@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 from youtube_to_md.analyzer import (
@@ -28,6 +30,29 @@ from youtube_to_md.transcript import (
     fetch_transcript_with_fallback,
 )
 from youtube_to_md.urls import is_playlist_url, load_urls_from_file, parse_video_target
+
+
+def _load_dotenv_if_present() -> None:
+    """Load key=value pairs from .env without overriding existing environment variables."""
+    candidates = [Path.cwd() / ".env", Path(__file__).resolve().parents[2] / ".env"]
+    seen: set[Path] = set()
+    for env_path in candidates:
+        resolved = env_path.resolve()
+        if resolved in seen or not resolved.is_file():
+            continue
+        seen.add(resolved)
+        try:
+            for raw_line in resolved.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                key = key.strip()
+                val = val.strip().strip('"').strip("'")
+                if key:
+                    os.environ.setdefault(key, val)
+        except OSError:
+            continue
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -75,6 +100,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--whisper-model",
         default="small",
         help="faster-whisper model size when using audio transcription (default: small).",
+    )
+    parser.add_argument(
+        "--language",
+        default=None,
+        help="Preferred transcript/Whisper language code (e.g. tr, en).",
     )
     parser.add_argument(
         "--model",
@@ -133,6 +163,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point. Returns 0 on full/partial success, 1 if all fail or no inputs."""
+    _load_dotenv_if_present()
     parser = build_parser()
     args = parser.parse_args(argv)
 
@@ -221,12 +252,15 @@ def main(argv: list[str] | None = None) -> int:
                 video = fetch_from_fixture(target.video_id, target.canonical_url, args.fixture_dir)
             else:
                 meta = fetch_video_metadata(target.video_id, target.canonical_url, cache=cache)
+                pref_langs = (args.language,) if args.language else ("tr", "en")
                 video = fetch_transcript_with_fallback(
                     target.video_id,
                     target.canonical_url,
                     metadata=meta,
                     backend=args.transcript_backend,
                     whisper_model=args.whisper_model,
+                    languages=pref_langs,
+                    whisper_language=args.language,
                     cache=cache,
                 )
         except TranscriptFetchError as exc:
@@ -281,7 +315,11 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:  # noqa: BLE001
             print(f"Warning: Gemini cross-video synthesis skipped: {exc}", file=sys.stderr)
 
-    cross_path = args.out_dir / "cross-video-synthesis.md"
+    if args.vault_preset != "none" and args.fixture_dir is None:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        cross_path = args.out_dir / f"cross-video-synthesis-{stamp}.md"
+    else:
+        cross_path = args.out_dir / "cross-video-synthesis.md"
     write_note_atomic(
         cross_path,
         render_cross_video_note(

@@ -62,13 +62,91 @@ def select_target_keyframes(
     ]
 
 
+def _extract_from_input(
+    ffmpeg_exe: str,
+    input_source: str,
+    targets: list[KeyframeHint],
+    assets_dir: Path,
+    video_id: str,
+    timeout_seconds: int = 60,
+) -> list[ExtractedFrame]:
+    """Run ffmpeg -ss for each target timestamp against a local file or stream URL."""
+    extracted: list[ExtractedFrame] = []
+    for hint in targets:
+        fname = _frame_filename(hint.timestamp_seconds)
+        dest = assets_dir / fname
+        ff_cmd = [
+            ffmpeg_exe,
+            "-y",
+            "-ss",
+            f"{max(0.0, hint.timestamp_seconds):.2f}",
+            "-i",
+            input_source,
+            "-frames:v",
+            "1",
+            "-q:v",
+            "2",
+            str(dest),
+        ]
+        try:
+            ff_proc = subprocess.run(
+                ff_cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=timeout_seconds,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            if input_source.startswith("http"):
+                return []
+            continue
+        if ff_proc.returncode == 0 and dest.exists() and dest.stat().st_size > 0:
+            rel = f"assets/{video_id}/{fname}"
+            extracted.append(
+                ExtractedFrame(
+                    timestamp_seconds=hint.timestamp_seconds,
+                    caption=hint.caption,
+                    relative_path=rel,
+                )
+            )
+    return extracted
+
+
+def _resolve_stream_url(cmd_prefix: list[str], canonical_url: str) -> str | None:
+    """Resolve a direct HTTP video stream URL via yt-dlp -g for fast range-seeking."""
+    cmd = [
+        *cmd_prefix,
+        "-g",
+        "-f",
+        "bestvideo[height<=720][ext=mp4]/best[height<=720]/best",
+        "--no-playlist",
+        "--no-warnings",
+        canonical_url,
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip().splitlines()[0].strip()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
 def extract_video_frames(
     video: VideoData,
     out_dir: Path,
     hints: list[KeyframeHint] | None = None,
     max_frames: int = 5,
 ) -> list[ExtractedFrame]:
-    """Download video temporarily and extract PNG frames at key timestamps via ffmpeg."""
+    """Extract PNG frames at key timestamps via fast stream-seek, falling back to download."""
     ffmpeg_exe = shutil.which("ffmpeg")
     cmd_prefix = _find_yt_dlp_cmd()
     if not ffmpeg_exe or cmd_prefix is None:
@@ -81,7 +159,16 @@ def extract_video_frames(
     assets_dir = out_dir / "assets" / video.video_id
     assets_dir.mkdir(parents=True, exist_ok=True)
 
-    extracted: list[ExtractedFrame] = []
+    # Fast path: seek directly on remote stream URL without downloading the entire video.
+    stream_url = _resolve_stream_url(cmd_prefix, video.canonical_url)
+    if stream_url:
+        fast_frames = _extract_from_input(
+            ffmpeg_exe, stream_url, targets, assets_dir, video.video_id, timeout_seconds=15
+        )
+        if fast_frames:
+            return fast_frames
+
+    # Fallback path: download video temporarily and extract frames locally.
     with tempfile.TemporaryDirectory(prefix="yt2md_video_") as tmp:
         tmp_path = Path(tmp)
         out_template = str(tmp_path / "%(id)s.%(ext)s")
@@ -109,40 +196,6 @@ def extract_video_frames(
         video_files = [p for p in tmp_path.iterdir() if p.is_file()]
         if not video_files:
             return []
-        local_video = video_files[0]
-
-        for hint in targets:
-            fname = _frame_filename(hint.timestamp_seconds)
-            dest = assets_dir / fname
-            ff_cmd = [
-                ffmpeg_exe,
-                "-y",
-                "-ss",
-                f"{max(0.0, hint.timestamp_seconds):.2f}",
-                "-i",
-                str(local_video),
-                "-frames:v",
-                "1",
-                "-q:v",
-                "2",
-                str(dest),
-            ]
-            ff_proc = subprocess.run(
-                ff_cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                timeout=60,
-                check=False,
-            )
-            if ff_proc.returncode == 0 and dest.exists() and dest.stat().st_size > 0:
-                rel = f"assets/{video.video_id}/{fname}"
-                extracted.append(
-                    ExtractedFrame(
-                        timestamp_seconds=hint.timestamp_seconds,
-                        caption=hint.caption,
-                        relative_path=rel,
-                    )
-                )
-
-    return extracted
+        return _extract_from_input(
+            ffmpeg_exe, str(video_files[0]), targets, assets_dir, video.video_id
+        )

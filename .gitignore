@@ -11,5 +11,6 @@ output/
 output-demo/
 output-acceptance/
 output-live-whisper/
+output-live-tech/
 .pytest_cache/
 .ruff_cache/

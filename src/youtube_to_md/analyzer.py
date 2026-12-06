@@ -43,7 +43,7 @@ def _format_ts(seconds: float) -> str:
     return f"{minutes:02d}:{secs:02d}"
 
 
-def _build_transcript_context(segments: list[TranscriptSegment], max_chars: int = 24000) -> str:
+def _build_transcript_context(segments: list[TranscriptSegment], max_chars: int = 80000) -> str:
     """Format timestamped transcript lines within a safe prompt budget."""
     lines: list[str] = []
     used = 0
@@ -200,25 +200,39 @@ def analyze_video_with_gemini(
     )
 
     client = genai.Client()
+    used_model = model
     try:
         interaction = client.interactions.create(
-            model=model,
+            model=used_model,
             input=[
                 {"type": "text", "text": prompt},
                 {"type": "video", "uri": video.canonical_url},
             ],
         )
         raw_output = (getattr(interaction, "output_text", None) or "").strip()
-    except Exception:
-        if not download_fallback:
+    except Exception as exc:
+        err_lower = str(exc).lower()
+        if "503" in err_lower or "service_unavailable" in err_lower or "high demand" in err_lower:
+            fallback_model = "gemini-3.5-flash-lite" if model != "gemini-3.5-flash-lite" else "gemini-4-neon"
+            used_model = fallback_model
+            interaction = client.interactions.create(
+                model=used_model,
+                input=[
+                    {"type": "text", "text": prompt},
+                    {"type": "video", "uri": video.canonical_url},
+                ],
+            )
+            raw_output = (getattr(interaction, "output_text", None) or "").strip()
+        elif download_fallback:
+            raw_output = _analyze_via_file_upload(client, video, prompt, model)
+        else:
             raise
-        raw_output = _analyze_via_file_upload(client, video, prompt, model)
 
     if not raw_output:
         return None
 
     md_body, keyframes = _parse_keyframes_block(raw_output)
-    result = AnalysisResult(markdown_body=md_body, keyframes=keyframes, model_used=model)
+    result = AnalysisResult(markdown_body=md_body, keyframes=keyframes, model_used=used_model)
 
     if cache is not None:
         cache.set_json(video.video_id, cache_key, result)

@@ -113,6 +113,47 @@ class TestSlice3Offline(unittest.TestCase):
         self.assertEqual(res.markdown_body, "Fallback file analysis")
         mock_fb.assert_called_once()
 
+    def test_dotenv_loader_does_not_override_existing_env(self) -> None:
+        from youtube_to_md.cli import _load_dotenv_if_present
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text('YT2MD_TEST_A="from_file"\nYT2MD_TEST_B=from_file\n', encoding="utf-8")
+            with (
+                patch("youtube_to_md.cli.Path.cwd", return_value=Path(tmp)),
+                patch.dict(os.environ, {"YT2MD_TEST_A": "already_set"}, clear=False),
+            ):
+                os.environ.pop("YT2MD_TEST_B", None)
+                _load_dotenv_if_present()
+                self.assertEqual(os.environ.get("YT2MD_TEST_A"), "already_set")
+                self.assertEqual(os.environ.get("YT2MD_TEST_B"), "from_file")
+                os.environ.pop("YT2MD_TEST_B", None)
+
+    def test_frames_fast_stream_seek_skips_full_download(self) -> None:
+        from youtube_to_md.frames import ExtractedFrame, extract_video_frames
+
+        video = VideoData(
+            video_id="streamVid01",
+            canonical_url="https://www.youtube.com/watch?v=streamVid01",
+            title="Stream Seek Test",
+            channel="Dev",
+            duration_seconds=120.0,
+        )
+        fake_frame = ExtractedFrame(15.0, "Key moment", "assets/streamVid01/00_15.png")
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                patch("youtube_to_md.frames.shutil.which", return_value="ffmpeg"),
+                patch("youtube_to_md.frames._find_yt_dlp_cmd", return_value=["yt-dlp"]),
+                patch("youtube_to_md.frames._resolve_stream_url", return_value="https://example.com/stream.mp4"),
+                patch("youtube_to_md.frames._extract_from_input", return_value=[fake_frame]) as mock_ext,
+                patch("youtube_to_md.frames.subprocess.run") as mock_subproc,
+            ):
+                frames = extract_video_frames(video, Path(tmp))
+
+        self.assertEqual(len(frames), 1)
+        mock_ext.assert_called_once()
+        mock_subproc.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
