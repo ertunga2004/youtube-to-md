@@ -5,10 +5,15 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
+import tempfile
+import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from youtube_to_md.cache import LocalCache
+from youtube_to_md.metadata import _find_yt_dlp_cmd
 from youtube_to_md.transcript import TranscriptSegment, VideoData
 
 
@@ -90,11 +95,59 @@ def is_gemini_available() -> bool:
         return False
 
 
+def _analyze_via_file_upload(
+    client: Any,
+    video: VideoData,
+    prompt: str,
+    model: str,
+) -> str:
+    """Download video temporarily and upload via Gemini Files API for non-public fallback."""
+    cmd_prefix = _find_yt_dlp_cmd()
+    if cmd_prefix is None:
+        raise RuntimeError("yt-dlp is required for --download-fallback.")
+
+    with tempfile.TemporaryDirectory(prefix="yt2md_fb_") as tmp:
+        tmp_path = Path(tmp)
+        dl_cmd = [
+            *cmd_prefix,
+            "-f",
+            "best[height<=720][ext=mp4]/best[height<=720]/best",
+            "--no-playlist",
+            "--no-warnings",
+            "-o",
+            str(tmp_path / "%(id)s.%(ext)s"),
+            video.canonical_url,
+        ]
+        proc = subprocess.run(dl_cmd, capture_output=True, text=True, timeout=300, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(f"Video download fallback failed: {proc.stderr.strip()}")
+        files = [p for p in tmp_path.iterdir() if p.is_file()]
+        if not files:
+            raise RuntimeError("No video file produced by yt-dlp.")
+
+        uploaded = client.files.upload(file=str(files[0]))
+        while not uploaded.state or uploaded.state.name != "ACTIVE":
+            if uploaded.state and uploaded.state.name == "FAILED":
+                raise RuntimeError("Gemini Files API video processing failed.")
+            time.sleep(5)
+            uploaded = client.files.get(name=uploaded.name)
+
+        interaction = client.interactions.create(
+            model=model,
+            input=[
+                {"type": "text", "text": prompt},
+                {"type": "video", "uri": uploaded.uri, "mime_type": uploaded.mime_type},
+            ],
+        )
+        return (getattr(interaction, "output_text", None) or "").strip()
+
+
 def analyze_video_with_gemini(
     video: VideoData,
     mode: str = "knowledge",
     model: str = "gemini-4-hydrogen",
     cache: LocalCache | None = None,
+    download_fallback: bool = False,
 ) -> AnalysisResult | None:
     """Analyze a video with Gemini Interactions API, grounded on its transcript."""
     if not is_gemini_available():
@@ -147,14 +200,20 @@ def analyze_video_with_gemini(
     )
 
     client = genai.Client()
-    interaction = client.interactions.create(
-        model=model,
-        input=[
-            {"type": "text", "text": prompt},
-            {"type": "video", "uri": video.canonical_url},
-        ],
-    )
-    raw_output = (getattr(interaction, "output_text", None) or "").strip()
+    try:
+        interaction = client.interactions.create(
+            model=model,
+            input=[
+                {"type": "text", "text": prompt},
+                {"type": "video", "uri": video.canonical_url},
+            ],
+        )
+        raw_output = (getattr(interaction, "output_text", None) or "").strip()
+    except Exception:
+        if not download_fallback:
+            raise
+        raw_output = _analyze_via_file_upload(client, video, prompt, model)
+
     if not raw_output:
         return None
 
@@ -172,28 +231,64 @@ def synthesize_videos_with_gemini(
     analyses: dict[str, AnalysisResult],
     model: str = "gemini-4-hydrogen",
 ) -> str | None:
-    """Produce a semantic cross-video synthesis using Gemini when 2+ videos succeeded."""
+    """Produce a semantic cross-video synthesis (direct for <=10 videos, Map-Reduce for 10+)."""
     if len(videos) < 2 or not is_gemini_available():
         return None
 
     from google import genai
 
-    summaries: list[str] = []
-    for v in videos[:10]:
-        body = analyses[v.video_id].markdown_body if v.video_id in analyses else _build_transcript_context(v.segments, max_chars=4000)
-        summaries.append(f"### Video: {v.title} ({v.video_id}) - {v.canonical_url}\n{body[:4000]}")
-
-    prompt = (
-        "Synthesize the following YouTube videos into a unified Markdown knowledge report. "
-        "Include: 1) Shared Themes & Agreements (citing video IDs and [MM:SS] timestamps), "
-        "2) Complementary or Contrasting Approaches, 3) Recommended Learning Path / Takeaways.\n\n"
-        + "\n\n".join(summaries)
-    )
-
     client = genai.Client()
-    interaction = client.interactions.create(
-        model=model,
-        input=[{"type": "text", "text": prompt}],
+
+    def _summarize_batch(batch: list[VideoData], batch_idx: int | None = None) -> str:
+        summaries: list[str] = []
+        for v in batch:
+            body = (
+                analyses[v.video_id].markdown_body
+                if v.video_id in analyses
+                else _build_transcript_context(v.segments, max_chars=4000)
+            )
+            summaries.append(
+                f"### Video: {v.title} ({v.video_id}) - {v.canonical_url}\n{body[:4000]}"
+            )
+        scope_label = f"Batch {batch_idx} of " if batch_idx is not None else ""
+        prompt = (
+            f"Synthesize this {scope_label}YouTube video group into a unified Markdown knowledge report. "
+            "Include: 1) Shared Themes & Agreements (citing video IDs and [MM:SS] timestamps), "
+            "2) Complementary or Contrasting Approaches, 3) Recommended Learning Path / Takeaways.\n\n"
+            + "\n\n".join(summaries)
+        )
+        interaction = client.interactions.create(
+            model=model,
+            input=[{"type": "text", "text": prompt}],
+        )
+        return (getattr(interaction, "output_text", None) or "").strip()
+
+    if len(videos) <= 10:
+        text = _summarize_batch(videos)
+        return text or None
+
+    # Map-Reduce for 10+ videos: map in batches of 8, then reduce into one report.
+    batch_size = 8
+    mapped_summaries: list[str] = []
+    for idx in range(0, len(videos), batch_size):
+        batch = videos[idx : idx + batch_size]
+        batch_text = _summarize_batch(batch, batch_idx=(idx // batch_size) + 1)
+        if batch_text:
+            mapped_summaries.append(batch_text)
+
+    if not mapped_summaries:
+        return None
+
+    reduce_prompt = (
+        f"You are performing the final Reduce synthesis across {len(videos)} YouTube videos "
+        f"({len(mapped_summaries)} mapped batch reports). Produce ONE cohesive Markdown knowledge report "
+        "preserving key video IDs and [MM:SS] timestamps, highlighting overarching themes, contrasts, "
+        "and a unified learning roadmap.\n\n"
+        + "\n\n---\n\n".join(mapped_summaries)
     )
-    text = (getattr(interaction, "output_text", None) or "").strip()
-    return text or None
+    final_interaction = client.interactions.create(
+        model=model,
+        input=[{"type": "text", "text": reduce_prompt}],
+    )
+    final_text = (getattr(final_interaction, "output_text", None) or "").strip()
+    return final_text or None

@@ -202,11 +202,20 @@ def _extract_knowledge_sections(
     return sections
 
 
+def write_note_atomic(path: Path, content: str) -> None:
+    """Write UTF-8 text atomically using a temporary sibling file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.tmp")
+    tmp_path.write_text(content, encoding="utf-8")
+    tmp_path.replace(path)
+
+
 def render_video_note(
     video: VideoData,
     mode: str = "knowledge",
     analysis: "AnalysisResult | None" = None,
     frames: "list[ExtractedFrame] | None" = None,
+    vault_preset: str = "none",
 ) -> str:
     """Render a single video's structured UTF-8 Markdown note."""
     generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -228,6 +237,14 @@ def render_video_note(
         f'transcript_status: "{video.transcript_status}"',
         f'source_kind: "{video.source_kind}"',
     ]
+    if vault_preset in {"obsidian", "bilig"}:
+        tag_list = ["youtube", mode] + [kw for kw in keywords[:4] if kw.isalnum()]
+        unique_tags = list(dict.fromkeys(tag_list))
+        lines.append(f"tags: [{', '.join(unique_tags)}]")
+    if vault_preset == "bilig":
+        lines.append('kind: "source"')
+        lines.append('source_type: "youtube"')
+        lines.append('visibility: "internal"')
     if analysis and analysis.model_used:
         lines.append(f'llm_model: "{analysis.model_used}"')
     lines.extend(
@@ -248,7 +265,10 @@ def render_video_note(
     )
 
     if keywords:
-        lines.append(", ".join(f"`{kw}`" for kw in keywords))
+        if vault_preset in {"obsidian", "bilig"}:
+            lines.append(", ".join(f"[[{kw}]]" for kw in keywords))
+        else:
+            lines.append(", ".join(f"`{kw}`" for kw in keywords))
     else:
         lines.append("_No recurring keywords extracted._")
 

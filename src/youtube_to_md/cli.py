@@ -17,6 +17,7 @@ from youtube_to_md.formatter import (
     note_filename,
     render_cross_video_note,
     render_video_note,
+    write_note_atomic,
 )
 from youtube_to_md.frames import ExtractedFrame, extract_video_frames
 from youtube_to_md.metadata import expand_playlist_urls, fetch_video_metadata
@@ -49,8 +50,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--out-dir",
         type=Path,
-        default=Path("output"),
-        help="Directory where Markdown notes will be written (default: ./output).",
+        default=None,
+        help="Directory where Markdown notes will be written (default: ./output, or Bilig inbox with --vault-preset bilig).",
     )
     parser.add_argument(
         "--fixture-dir",
@@ -101,6 +102,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable local metadata/transcript/analysis caching.",
     )
     parser.add_argument(
+        "--vault-preset",
+        choices=["none", "obsidian", "bilig"],
+        default="none",
+        help="Format frontmatter/links for Obsidian or Bilig vault (default: none).",
+    )
+    parser.add_argument(
+        "--download-fallback",
+        action="store_true",
+        help="Fall back to temporary yt-dlp download + Gemini Files API if public URL analysis fails.",
+    )
+    parser.add_argument(
         "--cache-dir",
         type=Path,
         default=Path(".yt2md_cache"),
@@ -146,11 +158,24 @@ def main(argv: list[str] | None = None) -> int:
         parser.print_help(sys.stderr)
         return 1
 
+    if args.out_dir is None:
+        if args.vault_preset == "bilig":
+            args.out_dir = Path("c:/bilig/📥 000-Inbox/YouTube")
+        else:
+            args.out_dir = Path("output")
+
     if args.dry_run:
-        print(f"Dry-run: {len(raw_inputs)} input(s), out_dir={args.out_dir}, mode={args.mode}")
+        print(
+            f"Dry-run: {len(raw_inputs)} input(s), out_dir={args.out_dir}, "
+            f"mode={args.mode}, vault_preset={args.vault_preset}"
+        )
         for item in raw_inputs:
             if is_playlist_url(item):
-                print(f"  [PLAYLIST] {item}")
+                try:
+                    pl_urls = expand_playlist_urls(item)
+                    print(f"  [PLAYLIST] {item} -> {len(pl_urls)} video(s)")
+                except RuntimeError as exc:
+                    print(f"  [PLAYLIST] {item} (expansion unavailable: {exc})")
                 continue
             try:
                 target = parse_video_target(item)
@@ -214,7 +239,11 @@ def main(argv: list[str] | None = None) -> int:
         if use_llm:
             try:
                 analysis = analyze_video_with_gemini(
-                    video, mode=args.mode, model=args.model, cache=cache
+                    video,
+                    mode=args.mode,
+                    model=args.model,
+                    cache=cache,
+                    download_fallback=args.download_fallback,
                 )
             except Exception as exc:  # noqa: BLE001
                 print(
@@ -230,9 +259,15 @@ def main(argv: list[str] | None = None) -> int:
             frames = extract_video_frames(video, args.out_dir, hints=hints)
 
         out_path = args.out_dir / note_filename(video)
-        out_path.write_text(
-            render_video_note(video, mode=args.mode, analysis=analysis, frames=frames),
-            encoding="utf-8",
+        write_note_atomic(
+            out_path,
+            render_video_note(
+                video,
+                mode=args.mode,
+                analysis=analysis,
+                frames=frames,
+                vault_preset=args.vault_preset,
+            ),
         )
         videos.append(video)
         note_paths[video.video_id] = out_path
@@ -247,11 +282,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Warning: Gemini cross-video synthesis skipped: {exc}", file=sys.stderr)
 
     cross_path = args.out_dir / "cross-video-synthesis.md"
-    cross_path.write_text(
+    write_note_atomic(
+        cross_path,
         render_cross_video_note(
             videos, failures, note_paths, gemini_synthesis=gemini_synthesis
         ),
-        encoding="utf-8",
     )
 
     print(

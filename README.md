@@ -40,6 +40,9 @@ yt2md "https://www.youtube.com/watch?v=VIDEO_ID" --transcript-backend whisper --
 # Playlist veya çoklu URL dosyası
 yt2md "https://www.youtube.com/playlist?list=PL..." --out-dir ./notes
 
+# Bilig / Obsidian kasasına doğrudan aktarım (Inbox)
+yt2md "https://www.youtube.com/watch?v=aircAruvnKk" --vault-preset bilig --mode visual-code --extract-frames
+
 # Çevrimdışı deterministik demo (fixture)
 $env:PYTHONPATH="src"; py -3 -m youtube_to_md.cli --url-file tests\fixtures\sample_urls.txt --fixture-dir tests\fixtures --out-dir output-demo
 ```
