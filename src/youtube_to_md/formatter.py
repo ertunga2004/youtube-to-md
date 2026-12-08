@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -168,9 +169,14 @@ def timestamp_link(video_id: str, seconds: float) -> str:
     return f"[{label}](https://www.youtube.com/watch?v={video_id}&t={secs_int}s)"
 
 
+_TURKISH_ASCII_MAP = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosuCGIOSU")
+
+
 def slugify_ascii(text: str, max_len: int = 48) -> str:
-    """Convert text to an ASCII hyphenated slug."""
-    lowered = text.lower()
+    """Convert text (including Turkish characters) to an ASCII hyphenated slug."""
+    transliterated = text.translate(_TURKISH_ASCII_MAP)
+    normalized = unicodedata.normalize("NFKD", transliterated).encode("ascii", "ignore").decode("ascii")
+    lowered = normalized.lower()
     cleaned = re.sub(r"[^a-z0-9]+", "-", lowered).strip("-")
     if not cleaned:
         return "video"
@@ -268,13 +274,19 @@ def render_video_note(
     analysis: "AnalysisResult | None" = None,
     frames: "list[ExtractedFrame] | None" = None,
     vault_preset: str = "none",
+    ui_language: str | None = None,
+    include_full_transcript: bool = False,
 ) -> str:
     """Render a single video's structured UTF-8 Markdown note."""
+    is_tr = bool(ui_language and ui_language.lower().startswith("tr"))
     generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     duration_str = (
-        format_timestamp(video.duration_seconds) if video.duration_seconds > 0.0 else "Unknown"
+        format_timestamp(video.duration_seconds)
+        if video.duration_seconds > 0.0
+        else ("Bilinmiyor" if is_tr else "Unknown")
     )
-    keywords = extract_keywords([video], top_n=6)
+    semantic_tags = list(analysis.semantic_tags) if analysis and analysis.semantic_tags else []
+    keywords = semantic_tags[:6] if semantic_tags else extract_keywords([video], top_n=6)
     safe_title = video.title.replace('"', '\\"')
     safe_channel = video.channel.replace('"', '\\"')
 
@@ -290,8 +302,11 @@ def render_video_note(
         f'source_kind: "{video.source_kind}"',
     ]
     if vault_preset in {"obsidian", "bilig"}:
-        tag_list = ["youtube", mode] + [kw for kw in keywords[:4] if kw.isalnum()]
-        unique_tags = list(dict.fromkeys(tag_list))
+        tag_candidates = ["youtube", mode] + [
+            re.sub(r"[^a-z0-9çğıöşü_-]+", "-", kw.lower()).strip("-")
+            for kw in keywords[:5]
+        ]
+        unique_tags = list(dict.fromkeys(t for t in tag_candidates if t))
         lines.append(f"tags: [{', '.join(unique_tags)}]")
     if vault_preset == "bilig":
         lines.append('kind: "source"')
@@ -299,6 +314,20 @@ def render_video_note(
         lines.append('visibility: "internal"')
     if analysis and analysis.model_used:
         lines.append(f'llm_model: "{analysis.model_used}"')
+
+    lbl_source = "Kaynak" if is_tr else "Source"
+    lbl_channel = "Kanal" if is_tr else "Channel"
+    lbl_duration = "Süre" if is_tr else "Duration"
+    lbl_status = "Transkript Durumu" if is_tr else "Transcript Status"
+    heading_themes = "## Ana Temalar" if is_tr else "## Key Themes"
+    heading_chapters = "## Bölümler" if is_tr else "## Chapters"
+    heading_analysis = (
+        ("## Görsel ve Teknik Analiz" if mode == "visual-code" else "## Kapsamlı Bilgi Analizi")
+        if is_tr
+        else ("## Visual & Code Analysis" if mode == "visual-code" else "## Multimodal Knowledge Analysis")
+    )
+    heading_frames = "## Önemli Görsel Kareler" if is_tr else "## Key Visual Frames"
+
     lines.extend(
         [
             f'generated_at: "{generated_at}"',
@@ -306,12 +335,12 @@ def render_video_note(
             "",
             f"# {video.title}",
             "",
-            f"- **Source:** {video.canonical_url}",
-            f"- **Channel:** {video.channel}",
-            f"- **Duration:** {duration_str}",
-            f"- **Transcript Status:** {video.transcript_status} (`{video.source_kind}`)",
+            f"- **{lbl_source}:** {video.canonical_url}",
+            f"- **{lbl_channel}:** {video.channel}",
+            f"- **{lbl_duration}:** {duration_str}",
+            f"- **{lbl_status}:** {video.transcript_status} (`{video.source_kind}`)",
             "",
-            "## Key Themes",
+            heading_themes,
             "",
         ]
     )
@@ -322,27 +351,26 @@ def render_video_note(
         else:
             lines.append(", ".join(f"`{kw}`" for kw in keywords))
     else:
-        lines.append("_No recurring keywords extracted._")
+        lines.append("_Anahtar kavram çıkarılamadı._" if is_tr else "_No recurring keywords extracted._")
 
     if video.chapters:
-        lines.extend(["", "## Chapters", ""])
+        lines.extend(["", heading_chapters, ""])
         for ch in video.chapters:
             ch_link = timestamp_link(video.video_id, ch.start_seconds)
             lines.append(f"- {ch_link} {ch.title}")
 
     if mode == "transcript":
-        lines.extend(["", "## Timestamped Transcript", ""])
+        lines.extend(["", "## Zaman Damgalı Transkript" if is_tr else "## Timestamped Transcript", ""])
         if video.segments:
             for seg in video.segments:
                 link = timestamp_link(video.video_id, seg.start_seconds)
                 lines.append(f"- {link} {seg.text}")
         else:
-            lines.append("_No transcript segments available._")
+            lines.append("_Transkript segmenti yok._" if is_tr else "_No transcript segments available._")
     elif analysis is not None and analysis.markdown_body:
-        heading = "## Visual & Code Analysis" if mode == "visual-code" else "## Multimodal Knowledge Analysis"
-        lines.extend(["", heading, "", analysis.markdown_body])
+        lines.extend(["", heading_analysis, "", analysis.markdown_body])
     else:
-        lines.extend(["", "## Knowledge Sections", ""])
+        lines.extend(["", "## Bilgi Bölümleri" if is_tr else "## Knowledge Sections", ""])
         sections = _extract_knowledge_sections(video)
         if sections:
             for topic, segs in sections:
@@ -353,17 +381,35 @@ def render_video_note(
                     lines.append(f"- {link} {_concise_claim(seg.text)}")
                 lines.append("")
         else:
-            lines.append("_No transcript segments available._")
+            lines.append("_Transkript segmenti yok._" if is_tr else "_No transcript segments available._")
 
-    if frames:
-        lines.extend(["", "## Key Visual Frames", ""])
-        for frame in frames:
+    remaining_frames = [
+        f
+        for f in (frames or [])
+        if not (analysis and f.relative_path in analysis.markdown_body)
+    ]
+    if remaining_frames:
+        lines.extend(["", heading_frames, ""])
+        for frame in remaining_frames:
             ts_link = timestamp_link(video.video_id, frame.timestamp_seconds)
             ts_label = format_timestamp(frame.timestamp_seconds)
             lines.append(f"### {ts_link} — {frame.caption}")
             lines.append("")
             lines.append(f"![{ts_label} - {frame.caption}]({frame.relative_path})")
             lines.append("")
+
+    if include_full_transcript and mode != "transcript" and video.segments:
+        heading_tx = "## Tam Zaman Damgalı Transkript" if is_tr else "## Full Timestamped Transcript"
+        summary_label = (
+            f"Tüm konuşma metnini göster ({len(video.segments)} segment)"
+            if is_tr
+            else f"Show full transcript ({len(video.segments)} segments)"
+        )
+        lines.extend(["", heading_tx, "", "<details>", f"<summary>{summary_label}</summary>", ""])
+        for seg in video.segments:
+            link = timestamp_link(video.video_id, seg.start_seconds)
+            lines.append(f"- {link} {seg.text}")
+        lines.extend(["", "</details>"])
 
     lines.append("")
     return "\n".join(lines)

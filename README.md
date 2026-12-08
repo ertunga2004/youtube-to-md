@@ -8,9 +8,9 @@ Bir veya daha fazla YouTube videosunu (veya playlist'i) zaman damgalı, görsell
 - **Katman 1 — Hibrit Transkripsiyon (`youtube-transcript-api` + `MarkItDown` + `faster-whisper`):**
   - Önce hızlı ve ücretsiz altyazı çekimi (`youtube-transcript-api`, ardından `markitdown[youtube-transcription]`).
   - Altyazı yoksa (veya `--transcript-backend whisper` seçilirse) `yt-dlp` ile sesi indirip yerel `faster-whisper` (veya `GEMINI_API_KEY` varsa Gemini Files API) ile tüm konuşmayı zaman damgalı metne dönüştürür.
-- **Katman 2 — Multimodal Görsel & Kod Analizi (`google-genai` + `ffmpeg`):**
-  - Gemini Interactions API (`gemini-4-hydrogen` / `gemini-4-neon`) ile transkripte dayalı (grounded) bilgi notları, ekrandaki kod blokları, slayt özetleri ve Mermaid diyagramları üretir.
-  - `--extract-frames` (veya `--mode visual-code`) ile önemli anların `.png` karelerini `assets/<video_id>/` altına çıkarıp Markdown'a gömer.
+- **Katman 2 — Multimodal Görsel & Kod Analizi (`OpenCode NVIDIA NIM` varsayılan + `google-genai` opsiyonel + `ffmpeg`):**
+  - Varsayılan olarak yerel OpenCode CLI üzerinden NVIDIA NIM (`nemotron-3.5-super-vl-120b-a12b` kare okuma + `nemotron-3-ultra-550b-a55b` tam zaman çizelgesi sentezi) kullanır; `--llm-provider gemini` ile Gemini API seçeneği de desteklenir.
+  - `--extract-frames` (veya `--mode visual-code`) ile bölüm ofsetli `.png` karelerini `assets/<video_id>/` altına çıkarır, konu içine gömer ve en alta katlanabilir tam zaman damgalı transkript ekler.
 - **Çapraz Sentez (`cross-video-synthesis.md`):** Çoklu videolarda ortak temaları, farklı yaklaşımları ve zaman damgalı kaynak bağlantılarını tek raporda birleştirir.
 
 ## Kurulum

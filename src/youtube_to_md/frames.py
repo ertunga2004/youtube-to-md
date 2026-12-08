@@ -34,27 +34,47 @@ def _frame_filename(seconds: float) -> str:
 def select_target_keyframes(
     video: VideoData,
     hints: list[KeyframeHint] | None = None,
-    max_frames: int = 5,
+    max_frames: int = 10,
 ) -> list[KeyframeHint]:
-    """Choose up to max_frames timestamps from Gemini hints, chapters, or timeline."""
+    """Choose up to max_frames settled timestamps across the full video timeline."""
     if hints:
         return hints[:max_frames]
-
-    if video.chapters:
-        return [
-            KeyframeHint(timestamp_seconds=ch.start_seconds, caption=ch.title)
-            for ch in video.chapters[:max_frames]
-        ]
 
     duration = video.duration_seconds
     if duration <= 0.0 and video.segments:
         last = video.segments[-1]
         duration = last.start_seconds + last.duration_seconds
 
+    if video.chapters:
+        chapters = video.chapters
+        if len(chapters) > max_frames:
+            indices = sorted(
+                {
+                    round(i * (len(chapters) - 1) / max(1, max_frames - 1))
+                    for i in range(max_frames)
+                }
+            )
+            selected = [chapters[idx] for idx in indices]
+        else:
+            selected = list(chapters)
+
+        keyframes: list[KeyframeHint] = []
+        for ch in selected:
+            if ch.end_seconds > ch.start_seconds + 2.0:
+                settled = min(ch.start_seconds + 4.0, (ch.start_seconds + ch.end_seconds) / 2.0)
+            else:
+                settled = ch.start_seconds + 3.0
+                if duration > 4.0:
+                    settled = min(settled, duration - 1.0)
+                else:
+                    settled = ch.start_seconds
+            keyframes.append(KeyframeHint(timestamp_seconds=round(max(0.0, settled), 1), caption=ch.title))
+        return keyframes
+
     if duration <= 0.0:
         return [KeyframeHint(timestamp_seconds=0.0, caption="Opening frame")]
 
-    count = min(max_frames, 4)
+    count = min(max_frames, 8)
     step = duration / (count + 1)
     return [
         KeyframeHint(timestamp_seconds=round(step * (i + 1), 1), caption=f"Key moment {i + 1}")
@@ -144,7 +164,7 @@ def extract_video_frames(
     video: VideoData,
     out_dir: Path,
     hints: list[KeyframeHint] | None = None,
-    max_frames: int = 5,
+    max_frames: int = 10,
 ) -> list[ExtractedFrame]:
     """Extract PNG frames at key timestamps via fast stream-seek, falling back to download."""
     ffmpeg_exe = shutil.which("ffmpeg")

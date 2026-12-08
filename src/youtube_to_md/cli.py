@@ -11,7 +11,16 @@ from pathlib import Path
 from youtube_to_md.analyzer import (
     AnalysisResult,
     analyze_video_with_gemini,
+    analyze_video_with_opencode,
+    detect_primary_language,
+    is_gemini_available,
     synthesize_videos_with_gemini,
+    synthesize_videos_with_opencode,
+)
+from youtube_to_md.opencode_runner import (
+    DEFAULT_SYNTH_MODEL,
+    DEFAULT_VLM_MODEL,
+    is_opencode_available,
 )
 from youtube_to_md.cache import LocalCache
 from youtube_to_md.formatter import (
@@ -112,9 +121,36 @@ def build_parser() -> argparse.ArgumentParser:
         help="Preferred transcript/Whisper language code (e.g. tr, en).",
     )
     parser.add_argument(
+        "--llm-provider",
+        choices=["opencode", "gemini", "none"],
+        default="opencode",
+        help="Multimodal LLM backend (default: opencode using NVIDIA NIM).",
+    )
+    parser.add_argument(
+        "--vlm-model",
+        default=DEFAULT_VLM_MODEL,
+        help=f"OpenCode NVIDIA VLM model for screenshot inspection (default: {DEFAULT_VLM_MODEL}).",
+    )
+    parser.add_argument(
+        "--synth-model",
+        default=DEFAULT_SYNTH_MODEL,
+        help=f"OpenCode NVIDIA model for full-timeline synthesis (default: {DEFAULT_SYNTH_MODEL}).",
+    )
+    parser.add_argument(
+        "--max-frames",
+        type=int,
+        default=10,
+        help="Maximum PNG keyframes extracted per video (default: 10).",
+    )
+    parser.add_argument(
+        "--no-full-transcript",
+        action="store_true",
+        help="Omit collapsible full timestamped transcript from knowledge/visual-code notes.",
+    )
+    parser.add_argument(
         "--model",
         default="gemini-4-hydrogen",
-        help="Gemini model for multimodal analysis (default: gemini-4-hydrogen).",
+        help="Gemini model when --llm-provider gemini is used (default: gemini-4-hydrogen).",
     )
     parser.add_argument(
         "--extract-frames",
@@ -257,7 +293,20 @@ def main(argv: list[str] | None = None) -> int:
             expanded_inputs.append(item)
 
     cache = LocalCache(args.cache_dir, enabled=not args.no_cache and args.fixture_dir is None)
-    use_llm = not args.no_llm and args.fixture_dir is None and args.mode != "transcript"
+    if args.no_llm or args.fixture_dir is not None or args.mode == "transcript":
+        effective_provider = "none"
+    elif args.llm_provider == "opencode":
+        if is_opencode_available():
+            effective_provider = "opencode"
+        elif is_gemini_available():
+            effective_provider = "gemini"
+        else:
+            effective_provider = "none"
+    elif args.llm_provider == "gemini":
+        effective_provider = "gemini" if is_gemini_available() else "none"
+    else:
+        effective_provider = "none"
+
     should_extract_frames = (
         (args.extract_frames or args.mode == "visual-code")
         and not args.no_frames
@@ -267,6 +316,7 @@ def main(argv: list[str] | None = None) -> int:
     videos: list[VideoData] = []
     analyses: dict[str, AnalysisResult] = {}
     note_paths: dict[str, Path] = {}
+    last_lang: str | None = args.language
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -299,8 +349,37 @@ def main(argv: list[str] | None = None) -> int:
             )
             continue
 
+        effective_lang: str | None = (
+            detect_primary_language(video, args.language)
+            if args.fixture_dir is None
+            else args.language
+        )
+        if effective_lang:
+            last_lang = effective_lang
+
         analysis: AnalysisResult | None = None
-        if use_llm:
+        frames: list[ExtractedFrame] = []
+
+        if effective_provider == "opencode":
+            if should_extract_frames:
+                frames = extract_video_frames(video, args.out_dir, max_frames=args.max_frames)
+            try:
+                analysis = analyze_video_with_opencode(
+                    video,
+                    frames=frames,
+                    out_dir=args.out_dir,
+                    mode=args.mode,
+                    vlm_model=args.vlm_model,
+                    synth_model=args.synth_model,
+                    cache=cache,
+                    output_language=effective_lang,
+                )
+            except Exception as exc:  # noqa: BLE001
+                print(
+                    f"Warning: OpenCode analysis skipped for {video.video_id}: {exc}",
+                    file=sys.stderr,
+                )
+        elif effective_provider == "gemini":
             try:
                 analysis = analyze_video_with_gemini(
                     video,
@@ -308,21 +387,29 @@ def main(argv: list[str] | None = None) -> int:
                     model=args.model,
                     cache=cache,
                     download_fallback=args.download_fallback,
-                    output_language=args.language,
+                    output_language=effective_lang,
                 )
             except Exception as exc:  # noqa: BLE001
                 print(
                     f"Warning: Gemini analysis skipped for {video.video_id}: {exc}",
                     file=sys.stderr,
                 )
-            if analysis is not None:
-                analyses[video.video_id] = analysis
+            if should_extract_frames:
+                hints = analysis.keyframes if analysis else None
+                frames = extract_video_frames(
+                    video, args.out_dir, hints=hints, max_frames=args.max_frames
+                )
+        elif should_extract_frames:
+            frames = extract_video_frames(video, args.out_dir, max_frames=args.max_frames)
 
-        frames: list[ExtractedFrame] = []
-        if should_extract_frames:
-            hints = analysis.keyframes if analysis else None
-            frames = extract_video_frames(video, args.out_dir, hints=hints)
+        if analysis is not None:
+            analyses[video.video_id] = analysis
 
+        include_full_tx = (
+            not args.no_full_transcript
+            and args.fixture_dir is None
+            and args.mode != "transcript"
+        )
         out_path = args.out_dir / note_filename(video)
         write_note_atomic(
             out_path,
@@ -332,36 +419,58 @@ def main(argv: list[str] | None = None) -> int:
                 analysis=analysis,
                 frames=frames,
                 vault_preset=args.vault_preset,
+                ui_language=effective_lang,
+                include_full_transcript=include_full_tx,
             ),
         )
         videos.append(video)
         note_paths[video.video_id] = out_path
 
-    gemini_synthesis: str | None = None
-    if use_llm and len(videos) >= 2:
+    semantic_synthesis: str | None = None
+    if effective_provider == "opencode" and len(videos) >= 2:
         try:
-            gemini_synthesis = synthesize_videos_with_gemini(
-                videos, analyses, model=args.model, output_language=args.language
+            semantic_synthesis = synthesize_videos_with_opencode(
+                videos,
+                analyses,
+                out_dir=args.out_dir,
+                synth_model=args.synth_model,
+                output_language=last_lang,
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"Warning: OpenCode cross-video synthesis skipped: {exc}", file=sys.stderr)
+    elif effective_provider == "gemini" and len(videos) >= 2:
+        try:
+            semantic_synthesis = synthesize_videos_with_gemini(
+                videos, analyses, model=args.model, output_language=last_lang
             )
         except Exception as exc:  # noqa: BLE001
             print(f"Warning: Gemini cross-video synthesis skipped: {exc}", file=sys.stderr)
 
-    if args.vault_preset != "none" and args.fixture_dir is None:
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-        cross_path = args.out_dir / f"cross-video-synthesis-{stamp}.md"
+    should_write_cross = (
+        args.fixture_dir is not None or len(videos) >= 2 or len(failures) > 0
+    )
+    if should_write_cross:
+        if args.vault_preset != "none" and args.fixture_dir is None:
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+            cross_path = args.out_dir / f"cross-video-synthesis-{stamp}.md"
+        else:
+            cross_path = args.out_dir / "cross-video-synthesis.md"
+        write_note_atomic(
+            cross_path,
+            render_cross_video_note(
+                videos, failures, note_paths, gemini_synthesis=semantic_synthesis
+            ),
+        )
+        print(
+            f"Completed: {len(videos)} succeeded, {len(failures)} failed. "
+            f"Cross-video note: {cross_path}"
+        )
     else:
-        cross_path = args.out_dir / "cross-video-synthesis.md"
-    write_note_atomic(
-        cross_path,
-        render_cross_video_note(
-            videos, failures, note_paths, gemini_synthesis=gemini_synthesis
-        ),
-    )
-
-    print(
-        f"Completed: {len(videos)} succeeded, {len(failures)} failed. "
-        f"Cross-video note: {cross_path}"
-    )
+        single_note = next(iter(note_paths.values()))
+        print(
+            f"Completed: {len(videos)} succeeded, {len(failures)} failed. "
+            f"Note: {single_note}"
+        )
 
     if not videos and failures:
         return 1

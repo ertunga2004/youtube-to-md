@@ -27,5 +27,5 @@ yt2md "<PLAYLIST_OR_URL>" --dry-run
 ```
 
 ## Notes
-- Requires `GEMINI_API_KEY` for multimodal Gemini analysis; pass `--no-llm` for zero-API deterministic output.
+- Defaults to `--llm-provider opencode` using NVIDIA NIM (`nemotron-3.5-super-vl-120b-a12b` + `nemotron-3-ultra-550b-a55b`); pass `--llm-provider gemini` (requires `GEMINI_API_KEY`) or `--no-llm` for zero-LLM deterministic output.
 - Requires `ffmpeg` on `PATH` for `--extract-frames` and optimal `faster-whisper` audio decoding.

@@ -13,5 +13,6 @@ output-acceptance/
 output-live-whisper/
 output-live-tech/
 output-test-flsm/
+output-test-opencode/
 .pytest_cache/
 .ruff_cache/
