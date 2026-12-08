@@ -154,6 +154,33 @@ class TestSlice3Offline(unittest.TestCase):
         mock_ext.assert_called_once()
         mock_subproc.assert_not_called()
 
+    def test_turkish_filler_stopwords_excluded_and_extract_playlist_url(self) -> None:
+        from youtube_to_md.formatter import extract_keywords
+        from youtube_to_md.urls import extract_playlist_url
+
+        self.assertEqual(
+            extract_playlist_url("https://www.youtube.com/watch?v=PXbg6xw652A&list=PLALRQSLvgHLQ"),
+            "https://www.youtube.com/playlist?list=PLALRQSLvgHLQ",
+        )
+        self.assertIsNone(extract_playlist_url("https://www.youtube.com/watch?v=FLSmKg4qhlA"))
+
+        video = VideoData(
+            video_id="trStop00001",
+            canonical_url="https://www.youtube.com/watch?v=trStop00001",
+            title="Türkçe Stopword Testi",
+            channel="Avenox",
+            duration_seconds=60.0,
+            segments=[
+                TranscriptSegment(0.0, 5.0, "Yani bu şekilde gemini ajan mimarisi çok temiz."),
+                TranscriptSegment(5.0, 5.0, "Şimdi burada sadece yani gemini ajan diyoruz."),
+            ],
+        )
+        kws = extract_keywords([video], top_n=4)
+        self.assertIn("gemini", kws)
+        self.assertIn("ajan", kws)
+        self.assertNotIn("şekilde", kws)
+        self.assertNotIn("yani", kws)
+
 
 if __name__ == "__main__":
     unittest.main()

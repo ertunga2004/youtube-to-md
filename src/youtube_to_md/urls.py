@@ -71,6 +71,23 @@ def is_playlist_url(raw: str) -> bool:
     return False
 
 
+def extract_playlist_url(raw: str) -> str | None:
+    """Return canonical playlist URL if a `list=` query parameter is present, else None."""
+    text = raw.strip()
+    if not text or _VIDEO_ID_RE.match(text):
+        return None
+    parsed = urlparse(text)
+    host = parsed.netloc.lower()
+    if host.startswith("www."):
+        host = host[4:]
+    if host not in {"youtube.com", "m.youtube.com", "music.youtube.com"}:
+        return None
+    list_vals = parse_qs(parsed.query).get("list", [])
+    if list_vals and list_vals[0].strip():
+        return f"https://www.youtube.com/playlist?list={list_vals[0].strip()}"
+    return None
+
+
 def parse_video_target(raw: str) -> VideoTarget:
     """Parse a raw URL or video ID into a canonical VideoTarget."""
     video_id = extract_video_id(raw)

@@ -29,7 +29,12 @@ from youtube_to_md.transcript import (
     fetch_from_fixture,
     fetch_transcript_with_fallback,
 )
-from youtube_to_md.urls import is_playlist_url, load_urls_from_file, parse_video_target
+from youtube_to_md.urls import (
+    extract_playlist_url,
+    is_playlist_url,
+    load_urls_from_file,
+    parse_video_target,
+)
 
 
 def _load_dotenv_if_present() -> None:
@@ -143,6 +148,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Fall back to temporary yt-dlp download + Gemini Files API if public URL analysis fails.",
     )
     parser.add_argument(
+        "--expand-playlist",
+        action="store_true",
+        help="Expand watch?v=...&list=... URLs as full playlists instead of single videos.",
+    )
+    parser.add_argument(
+        "--reverse-playlist",
+        action="store_true",
+        help="Process expanded playlist entries in reverse order (e.g. newest to oldest).",
+    )
+    parser.add_argument(
         "--cache-dir",
         type=Path,
         default=Path(".yt2md_cache"),
@@ -201,12 +216,19 @@ def main(argv: list[str] | None = None) -> int:
             f"mode={args.mode}, vault_preset={args.vault_preset}"
         )
         for item in raw_inputs:
-            if is_playlist_url(item):
+            pl_url = (
+                item
+                if is_playlist_url(item)
+                else (extract_playlist_url(item) if args.expand_playlist else None)
+            )
+            if pl_url:
                 try:
-                    pl_urls = expand_playlist_urls(item)
-                    print(f"  [PLAYLIST] {item} -> {len(pl_urls)} video(s)")
+                    pl_urls = expand_playlist_urls(pl_url)
+                    if args.reverse_playlist:
+                        pl_urls.reverse()
+                    print(f"  [PLAYLIST] {pl_url} -> {len(pl_urls)} video(s)")
                 except RuntimeError as exc:
-                    print(f"  [PLAYLIST] {item} (expansion unavailable: {exc})")
+                    print(f"  [PLAYLIST] {pl_url} (expansion unavailable: {exc})")
                 continue
             try:
                 target = parse_video_target(item)
@@ -218,9 +240,17 @@ def main(argv: list[str] | None = None) -> int:
     failures: list[FailedVideo] = []
     expanded_inputs: list[str] = []
     for item in raw_inputs:
-        if is_playlist_url(item) and args.fixture_dir is None:
+        pl_url = (
+            item
+            if is_playlist_url(item)
+            else (extract_playlist_url(item) if args.expand_playlist else None)
+        )
+        if pl_url and args.fixture_dir is None:
             try:
-                expanded_inputs.extend(expand_playlist_urls(item))
+                pl_urls = expand_playlist_urls(pl_url)
+                if args.reverse_playlist:
+                    pl_urls.reverse()
+                expanded_inputs.extend(pl_urls)
             except RuntimeError as exc:
                 failures.append(FailedVideo(raw_input=item, video_id=None, error=str(exc)))
         else:
@@ -278,6 +308,7 @@ def main(argv: list[str] | None = None) -> int:
                     model=args.model,
                     cache=cache,
                     download_fallback=args.download_fallback,
+                    output_language=args.language,
                 )
             except Exception as exc:  # noqa: BLE001
                 print(
@@ -310,7 +341,7 @@ def main(argv: list[str] | None = None) -> int:
     if use_llm and len(videos) >= 2:
         try:
             gemini_synthesis = synthesize_videos_with_gemini(
-                videos, analyses, model=args.model
+                videos, analyses, model=args.model, output_language=args.language
             )
         except Exception as exc:  # noqa: BLE001
             print(f"Warning: Gemini cross-video synthesis skipped: {exc}", file=sys.stderr)

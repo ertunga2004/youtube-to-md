@@ -148,12 +148,14 @@ def analyze_video_with_gemini(
     model: str = "gemini-4-hydrogen",
     cache: LocalCache | None = None,
     download_fallback: bool = False,
+    output_language: str | None = None,
 ) -> AnalysisResult | None:
     """Analyze a video with Gemini Interactions API, grounded on its transcript."""
     if not is_gemini_available():
         return None
 
-    cache_key = f"analysis_{mode}_{model}"
+    lang_suffix = f"_{output_language}" if output_language else ""
+    cache_key = f"analysis_{mode}_{model}{lang_suffix}"
     if cache is not None:
         cached = cache.get_json(video.video_id, cache_key)
         if cached and cached.get("markdown_body"):
@@ -172,18 +174,31 @@ def analyze_video_with_gemini(
 
     from google import genai
 
+    lang_rule = (
+        f"Write all narrative prose, section headings, and descriptions in '{output_language}' "
+        "(keeping exact code blocks, CLI commands, and identifiers verbatim)."
+        if output_language
+        else "Write all narrative prose, section headings, and descriptions in the video's "
+        "primary spoken language (matching the transcript, e.g. Turkish if the video is Turkish), "
+        "keeping exact code blocks, CLI commands, and identifiers verbatim."
+    )
+
     transcript_ctx = _build_transcript_context(video.segments)
     if mode == "visual-code":
         task_instruction = (
             "Produce a comprehensive technical Markdown analysis of this video. "
+            f"{lang_rule} "
+            "Start directly with ### numbered subsections without repeating the video title as H1/H2. "
             "Include: 1) Core concepts & architecture, 2) Exact code blocks or terminal commands "
             "shown on screen (in fenced code blocks), 3) Diagrams or workflows converted into "
             "valid Mermaid (`mermaid`) blocks, 4) Slide/visual takeaways with [MM:SS] timestamps."
         )
     else:
         task_instruction = (
-            "Produce a structured Markdown knowledge note of this video in the video's primary "
-            "language (or Turkish/English matching the transcript). Include: 1) Executive Summary, "
+            "Produce a structured Markdown knowledge note of this video. "
+            f"{lang_rule} "
+            "Start directly with ### numbered subsections without repeating the video title as H1/H2. "
+            "Include: 1) Executive Summary, "
             "2) Key Concepts & Arguments with [MM:SS] timestamps, 3) Notable Visuals/Examples shown "
             "on screen, 4) Actionable Takeaways."
         )
@@ -244,6 +259,7 @@ def synthesize_videos_with_gemini(
     videos: list[VideoData],
     analyses: dict[str, AnalysisResult],
     model: str = "gemini-4-hydrogen",
+    output_language: str | None = None,
 ) -> str | None:
     """Produce a semantic cross-video synthesis (direct for <=10 videos, Map-Reduce for 10+)."""
     if len(videos) < 2 or not is_gemini_available():
@@ -265,8 +281,13 @@ def synthesize_videos_with_gemini(
                 f"### Video: {v.title} ({v.video_id}) - {v.canonical_url}\n{body[:4000]}"
             )
         scope_label = f"Batch {batch_idx} of " if batch_idx is not None else ""
+        lang_hint = (
+            f" Write the synthesis in '{output_language}'."
+            if output_language
+            else " Match the primary language of the source videos."
+        )
         prompt = (
-            f"Synthesize this {scope_label}YouTube video group into a unified Markdown knowledge report. "
+            f"Synthesize this {scope_label}YouTube video group into a unified Markdown knowledge report.{lang_hint} "
             "Include: 1) Shared Themes & Agreements (citing video IDs and [MM:SS] timestamps), "
             "2) Complementary or Contrasting Approaches, 3) Recommended Learning Path / Takeaways.\n\n"
             + "\n\n".join(summaries)
