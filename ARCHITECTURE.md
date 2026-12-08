@@ -2,65 +2,69 @@
 
 ## 1. Genel Bakış
 
-Sistem, hız ve kesinlik için **deterministik çıkarım (MarkItDown + `yt-dlp`)** ile derin anlama ve görsel analiz için **multimodal LLM (Gemini Interactions API)** katmanlarını birleştiren 3 aşamalı bir pipeline olarak tasarlanmıştır.
+Sistem, deterministik veri çekimi (`yt-dlp`, `youtube-transcript-api`, `MarkItDown`, yerel `faster-whisper`) ile çok katmanlı multimodal görsel/kod analizini (**varsayılan OpenCode CLI üzerinden NVIDIA NIM** ve opsiyonel **Gemini Interactions API**) birleştiren **4 katmanlı** bir pipeline olarak tasarlanmıştır.
 
 ```mermaid
 flowchart TD
-    IN["Girdi: 1..N YouTube URL veya Playlist URL"] --> META["Katman 0: Metadata & Playlist Çözümleyici (yt-dlp)"]
-    META --> L1["Katman 1: Deterministik Transkript (MarkItDown)"]
-    L1 -->|Altyazı Var| CACHE["Yerel Önbellek (raw_transcript + metadata)"]
-    L1 -->|Altyazı Yok / 429 Hatası| L2
-    CACHE --> L2["Katman 2: Multimodal Analiz (Gemini Interactions API)"]
-    L2 -->|Tek/Çoklu Video + Grounded Prompt| SYNTH["Katman 3: Sentez & Markdown Şablon Motoru"]
-    SYNTH --> OUT["Çıktı: Obsidian/Vault Uyumlu .md Dosyaları"]
+    IN["Girdi: 1..N YouTube URL, --url-file veya Playlist"] --> L0["Katman 0: URL, Metadata & Playlist Çözümleyici (urls.py, metadata.py, cache.py)"]
+    L0 --> L1["Katman 1: Hibrit Transkripsiyon (youtube-transcript-api -> MarkItDown -> faster-whisper / Gemini Audio)"]
+    L1 --> CACHE["Yerel JSON Önbellek (.yt2md_cache/{video_id}/)"]
+    L0 --> FRAMES["Kare Çıkarımı (frames.py: yt-dlp -g akış arama + ffmpeg -ss, +4s bölüm ofseti)"]
+    CACHE --> L2["Katman 2: Multimodal Analiz (opencode_runner.py + analyzer.py)"]
+    FRAMES --> L2
+    L2 -->|"Varsayılan: OpenCode NVIDIA NIM"| NIM["VLM (nemotron-3.5-super-vl-120b-a12b, 4'lü kare) -> Sentez (nemotron-3-ultra-550b-a55b)"]
+    L2 -->|"Opsiyonel: --llm-provider gemini"| GEM["Gemini Interactions API (gemini-4-hydrogen / gemini-4-neon, 503 & --download-fallback)"]
+    L2 -->|"--no-llm / --mode transcript"| DET["Deterministik Yerel Bölümleme"]
+    NIM --> L3["Katman 3: Markdown Şablon & Sentez Motoru (formatter.py)"]
+    GEM --> L3
+    DET --> L3
+    L3 -->|"2–10 video: Doğrudan | 10+ video: Map-Reduce (8'li batch)"| OUT["Çıktı: UTF-8 .md + assets/{video_id}/*.png + cross-video-synthesis.md"]
 ```
 
 ## 2. Katman Sorumlulukları
 
-### Katman 0: Metadata & Girdi Çözümleyici
-- Tek video URL (`watch?v=`, `youtu.be/`, `shorts/`), virgülle ayrılmış çoklu URL veya Playlist URL'lerini normalize eder.
-- `yt-dlp --dump-json --skip-download` (veya hafif API) ile video başlığı, kanal adı, yayın tarihi, süre, açıklama ve varsa YouTube bölüm (chapter) zaman damgalarını alır.
-- Çıktı klasöründe dosya çakışmasını önlemek için ASCII slug üretir (`YYYY-MM-DD-video-basligi.md`).
+### Katman 0: URL, Metadata, Playlist & Önbellek (`urls.py`, `metadata.py`, `cache.py`)
+- Tek video URL (`watch?v=`, `youtu.be/`, `shorts/`, `embed/`, `live/`), 11 karakterlik ham video ID, `--url-file` ve Playlist URL'lerini normalize eder.
+- `--expand-playlist` ile `watch?v=...&list=...` bağlantılarını tam playlist'e açar; `--reverse-playlist` ile sırayı tersine çevirir (`yt-dlp --flat-playlist --dump-single-json`).
+- `yt-dlp --dump-json --skip-download` ile başlık, kanal, süre, yayın tarihi ve YouTube bölüm (`chapters`) işaretçilerini alır; `.yt2md_cache/<video_id>/` altında önbellekler (`--no-cache` ile kapatılabilir).
 
-### Katman 1: Deterministik Transkript (`markitdown[youtube-transcription]`)
-- `MarkItDown().convert(url)` çağrısı ile altyazı/transkript metnini sıfır LLM maliyetiyle çeker.
-- **Neden gerekli?**
-  - Sadece ham metin gerektiğinde Gemini kotasını tüketmez.
-  - Gemini analizine **grounding (dayanak)** verisi olarak verildiğinde özel isimlerin, terimlerin ve sayıların yanlış yazılma riskini azaltır.
-- **Hata Yönetimi:** Altyazı kapalıysa veya YouTube HTTP 429 rate-limit dönerse akışı kesmez; durumu `transcript_status: unavailable` olarak işaretleyip doğrudan Katman 2'ye devreder.
+### Katman 1: Hibrit Transkripsiyon (`transcript.py`, `audio_transcribe.py`)
+- Varsayılan `auto` zinciri sırasıyla şunları dener ve sonucu `.yt2md_cache/<video_id>/transcript.json` içine kaydeder:
+  1. `youtube-transcript-api` (`--language` tercihine göre, yoksa mevcut ilk altyazı dili).
+  2. `markitdown[youtube-transcription]` (`MarkItDown().convert`).
+  3. `faster-whisper` (`yt-dlp` ile ses indirme + `ffmpeg` PCM çözümleme + yerel `WhisperModel`, CUDA hatasında otomatik CPU geçişi; başarısız olursa ve `GEMINI_API_KEY` tanımlıysa Gemini Files API ses transkripsiyonu).
+- `--transcript-backend {auto,yt-api,markitdown,whisper}` ile doğrudan belirli katman seçilebilir.
 
-### Katman 2: Multimodal Analiz (`google-genai` Interactions API)
-- **Doğrudan YouTube URL Desteği:**
-  ```python
-  client.interactions.create(
-      model="gemini-4-hydrogen", # veya karmaşık sentezlerde gemini-4-neon
-      input=[
-          {"type": "text", "text": prompt},
-          {"type": "video", "uri": youtube_url},
-      ],
-  )
-  ```
-- **Model Seçim Stratejisi:**
-  - Varsayılan / hızlı analiz: `gemini-4-hydrogen`
-  - Çoklu video derin sentez / teknik kod çıkarımı: `gemini-4-neon`
-- **Görsel-İşitsel Çıkarım:**
-  - Ekranda gösterilen kod parçalarını, terminal çıktılarını, slayt başlıklarını, tabloları ve diyagramları (Mermaid formatına çevirerek) yakalar.
-  - Her ana fikri `[MM:SS]` zaman damgası ile bağlar.
+### Katman 2: Multimodal Analiz & Kare Çıkarımı (`opencode_runner.py`, `analyzer.py`, `frames.py`)
+- **Varsayılan Sağlayıcı (`--llm-provider opencode`):**
+  - `opencode_runner.py` yerel `opencode.exe` ikilisini `OPENCODE_PURE=1`, `stdin=subprocess.DEVNULL`, `permissions/policies=deny`, proje dışı config kapalı ve `https://integrate.api.nvidia.com/v1` sabitlenmiş izole ortamda çalıştırır; yalnızca `nvidia/*` modellerine izin verir.
+  - İki aşamalı analiz (`analyze_video_with_opencode`):
+    1. **Kare Okuma (`--vlm-model`, varsayılan `nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`):** Çıkarılan `.png` karelerini 4'lü gruplar halinde okuyup `INFORMATIVE` / `SKIP` ve ekran içi kod/diyagram/UI notları çıkarır (batch bazlı önbelleklenir).
+    2. **Tam Zaman Çizelgesi Sentezi (`--synth-model`, varsayılan `nvidia/nvidia/nemotron-3-ultra-550b-a55b`):** Transkript + bölümler + VLM görsel notlarını birleştirip tüm videoyu kapsayan Markdown gövdesi ve sonda `{"tags": [...]}` JSON bloğu üretir (hata durumunda `vlm_model`'e düşer).
+- **Opsiyonel Sağlayıcı (`--llm-provider gemini`):**
+  - `google-genai` Interactions API (`gemini-4-hydrogen`, 503 hatasında backoff + `gemini-4-neon` geçişi).
+  - `--download-fallback`: Public YouTube URI reddedilirse `yt-dlp` ile 720p MP4 indirip Gemini Files API (`client.files.upload`) üzerinden analiz eder.
+- **Kare Çıkarımı (`frames.py`):**
+  - `--mode visual-code` veya `--extract-frames` aktifse `--max-frames` (varsayılan `10`) kadar `.png` kareyi `assets/<video_id>/` klasörüne çıkarır.
+  - Önce `yt-dlp -g` ile akış URL'si çözülüp `ffmpeg -ss` ile doğrudan uzak aralık okuma (fast stream-seek) denenir; başarısız olursa geçici tam video indirme yedeğine geçilir.
+  - Bölüm varsa başlangıç geçiş ekranını atlamak için akıllı **`+4s` yerleşim ofseti** ve bölüm sayısı `--max-frames` değerini aşarsa zaman çizelgesine eşit aralıklı örnekleme uygulanır.
 
-### Katman 3: Çoklu Video Sentez & Şablon Motoru
-- **Mod A — Doğrudan Çoklu Girdi (2–10 Public Video):** Gemini 2.5+ ve 4 serisi modeller tek istekte en fazla **10 YouTube videosunu** doğrudan kabul eder. Kısa/orta uzunluktaki videolar (ör. toplam < 2 saat) tek çağrıda karşılaştırılarak sentezlenir.
-- **Mod B — Map-Reduce (10+ Video veya Uzun Videolar):**
-  1. *Map:* Her video ayrı ayrı yapılandırılmış ara JSON/MD bilgi birimine dönüştürülür ve diske önbelleklenir.
-  2. *Reduce:* Ara çıktılar birleştirilerek tek bir çapraz sentez raporu (ortak temalar, farklı yaklaşımlar, adım adım öğrenme haritası, kavram sözlüğü) üretilir.
-- **Markdown Format Standardı:**
-  - YAML Frontmatter (`title`, `source_urls`, `channels`, `duration`, `mode`, `created_at`, `tags`).
-  - İsteğe bağlı Obsidian wikilink/callouts desteği.
+### Katman 3: Markdown Şablon, Sentez & Kasa Motoru (`formatter.py`, `cli.py`)
+- **Dil & Dosya Adlandırma:** `detect_primary_language()` video başlığı ve ilk segmentlerden `tr`/`en` dilini algılar (`--language` ile zorlanabilir). `slugify_ascii()` Türkçe karakterleri ASCII'ye çevirir (`<video_id>-<ascii-slug>.md`).
+- **Zengin Markdown Çıktısı:**
+  - YAML Frontmatter (`title`, `url`, `video_id`, `channel`, `duration`, `mode`, `transcript_status`, `source_kind`, `llm_model`, `generated_at`).
+  - `--vault-preset bilig|obsidian` ile YAML `tags`, `[[wikilink]]` ana temalar; `bilig` önayarında ek olarak `kind: "source"`, `source_type: "youtube"`, `visibility: "internal"` ve varsayılan hedef `c:/bilig/📥 000-Inbox/YouTube`.
+  - Analiz metninde konu içine gömülen kareler alt kısımdaki `## Önemli Görsel Kareler` galerisinde tekrarlanmaz (tekilleştirme).
+  - `--no-full-transcript` verilmedikçe `knowledge` ve `visual-code` notlarının en altına `<details>` içinde katlanabilir tam zaman damgalı transkript eklenir.
+  - Tüm dosya yazımları `write_note_atomic()` ile geçici kardeş dosya üzerinden atomik yapılır.
+- **Çoklu Video & Map-Reduce:** 2–10 videoda doğrudan grup sentezi (`synthesize_videos_with_opencode` / `synthesize_videos_with_gemini`), 10+ videoda 8'li batch map + final reduce ile `cross-video-synthesis.md` (vault preset aktifken `cross-video-synthesis-YYYYMMDD-HHMMSS.md`) üretilir.
 
-## 3. Bilinen Sınırlar ve Çözüm Yolları
+## 3. Bilinen Sınırlar ve Açık Riskler
 
-| Sınır / Risk | Teknik Neden | Mimari Çözüm |
+| Sınır / Risk | Teknik Neden | Mevcut Durum / Planlanan Çözüm |
 | :--- | :--- | :--- |
-| **Private / Unlisted Videolar** | Gemini YouTube URL özelliği yalnızca **public** videoları destekler. | Opsiyonel `--download-fallback`: `yt-dlp` ile geçici indirip Gemini **File API** (`client.files.upload`) üzerinden analiz etme. |
-| **Free Tier Günlük Limit** | Ücretsiz katmanda günde en fazla **8 saat** YouTube video işleme sınırı vardır. | Toplam video süresini önceden hesaplayıp uyarma; Katman 1 transkript varsa `transcript-only` moduna düşebilme. |
-| **10 Video / İstek Sınırı** | Tek API isteğinde en fazla 10 video URI gönderilebilir. | 10 üzeri videolarda otomatik Map-Reduce moduna geçiş. |
-| **YouTube HTTP 429 (MarkItDown)** | Ardışık hızlı transkript istekleri IP engeline takılabilir. | İstekler arası jitter'lı bekleme + başarısızlıkta Gemini URL moduna otomatik geçiş. |
+| **NVIDIA NIM Rate-Limit (429)** | `opencode_runner.py` içinde HTTP 429 / ağ zaman aşımı için exponential backoff + jitter bulunmuyor. | Yalnızca `synth_model` hatasında `vlm_model` yedeği var; Faz 3'te retry/backoff eklenecek. |
+| **Kare Sayısı vs Bölüm Sayısı** | Varsayılan `--max-frames 10` değeri 10+ bölümlü videolarda bazı bölümleri atlar; LLM aynı kareyi komşu bölümlere gömebilir. | `--max-frames` CLI üzerinden artırılabilir; gelecekte sahne değişim algılama ve algısal tekilleştirme planlı. |
+| **Sıralı Alt Süreç Maliyeti** | `ffmpeg` kare çıkarımı ve VLM 4'lü batch çağrıları sıralı çalışır (ör. 10 dk videoda ~316s toplam süre). | Faz 3'te `ThreadPoolExecutor` paralelliği, kare önbelleği ve VLM öncesi çözünürlük optimizasyonu planlı. |
+| **Playlist & Map-Reduce Canlı E2E** | `expand_playlist_urls` ve 10+ video Map-Reduce yalnızca çevrimdışı birim testlerle doğrulandı. | Canlı playlist kabul testi henüz yapılmadı. |
+| **Private / Unlisted (`--download-fallback`)** | `yt-dlp` + Gemini Files API akışı yalnızca birim testte mock'landı. | Canlı unlisted video testi bekleniyor. |

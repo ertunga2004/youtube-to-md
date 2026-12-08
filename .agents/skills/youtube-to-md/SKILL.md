@@ -1,6 +1,6 @@
 ---
 name: youtube-to-md
-description: Convert YouTube videos or playlists into structured UTF-8 Markdown knowledge notes with Whisper/MarkItDown transcripts, Gemini multimodal visual/code analysis, and ffmpeg PNG frames.
+description: Convert YouTube videos or playlists into structured UTF-8 Markdown knowledge notes with Whisper/MarkItDown transcripts, OpenCode NVIDIA NIM default (or optional Gemini) multimodal visual/code analysis, and ffmpeg PNG frames.
 ---
 
 # `youtube-to-md` (`yt2md`) Agent Skill
