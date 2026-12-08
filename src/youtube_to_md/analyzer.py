@@ -6,13 +6,15 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from youtube_to_md.cache import LocalCache
+from youtube_to_md.cache import LocalCache, compute_fingerprint
 from youtube_to_md.metadata import _find_yt_dlp_cmd
 from youtube_to_md.opencode_runner import (
     DEFAULT_SYNTH_MODEL,
@@ -174,8 +176,11 @@ def _language_rule(lang: str) -> str:
     if lang.startswith("tr"):
         return (
             "Write 100% of section headings, narrative prose, explanations, and image captions "
-            "in natural Turkish, while keeping exact code blocks, CLI commands, flags, and technical "
-            "identifiers verbatim."
+            "in natural, grammatically clean Turkish, while keeping exact code blocks, CLI commands, "
+            "flags, and technical identifiers verbatim. Never drift into foreign/non-Turkish prose "
+            "words or Cyrillic/German characters (e.g., never write 'über', 'агент', or mixed-script "
+            "typos; use proper Turkish equivalents like 'üzerinden' and 'ajan'), and always place a "
+            "space after commas in prose."
         )
     return (
         f"Write all narrative prose, section headings, and descriptions in '{lang}', "
@@ -192,14 +197,20 @@ def analyze_video_with_opencode(
     synth_model: str = DEFAULT_SYNTH_MODEL,
     cache: LocalCache | None = None,
     output_language: str | None = None,
+    vlm_workers: int = 3,
+    synth_timeout: int = 450,
+    progress: bool = True,
 ) -> AnalysisResult | None:
-    """Two-stage OpenCode NVIDIA NIM analysis: VLM frame reading + Ultra full-timeline synthesis."""
+    """Two-stage OpenCode NVIDIA NIM analysis: parallel VLM frame reading + Ultra synthesis."""
     if not is_opencode_available():
         return None
 
     lang = detect_primary_language(video, output_language)
+    tx_fp = compute_fingerprint(*(f"{s.start_seconds:.2f}:{s.text}" for s in video.segments[:200]))
+    fr_fp = compute_fingerprint(*(f"{f.relative_path}:{f.timestamp_seconds:.1f}" for f in frames))
     cache_key = (
-        f"opencode_{mode}_{_slug_key(vlm_model)}_{_slug_key(synth_model)}_{lang}_f{len(frames)}"
+        f"opencode_{mode}_{_slug_key(vlm_model)}_{_slug_key(synth_model)}"
+        f"_{lang}_f{len(frames)}_{tx_fp}_{fr_fp}"
     )
     if cache is not None:
         cached = cache.get_json(video.video_id, cache_key)
@@ -216,39 +227,85 @@ def analyze_video_with_opencode(
 
     if frames:
         batch_size = 4
-        for batch_idx in range(0, len(frames), batch_size):
-            batch = frames[batch_idx : batch_idx + batch_size]
-            batch_cache_key = f"vlm_batch_{_slug_key(vlm_model)}_{lang}_{batch_idx}_{len(batch)}"
+        batches = [
+            (batch_idx, frames[batch_idx : batch_idx + batch_size])
+            for batch_idx in range(0, len(frames), batch_size)
+        ]
+        notes_by_pos: dict[int, str] = {}
+        uncached: list[tuple[int, int, list[ExtractedFrame], str]] = []
+
+        for pos, (batch_offset, batch) in enumerate(batches):
+            batch_cache_key = (
+                f"vlm_batch_{_slug_key(vlm_model)}_{lang}_{batch_offset}_{len(batch)}_{fr_fp}"
+            )
             cached_batch = cache.get_json(video.video_id, batch_cache_key) if cache else None
             if cached_batch and cached_batch.get("text"):
-                visual_notes.append(str(cached_batch["text"]))
-                continue
+                notes_by_pos[pos] = str(cached_batch["text"])
+            else:
+                uncached.append((pos, batch_offset, batch, batch_cache_key))
 
-            frame_lines = "\n".join(
-                f"{idx + 1}. File `{f.relative_path}` | Timestamp [{_format_ts(f.timestamp_seconds)}] | Chapter/Hint: {f.caption}"
-                for idx, f in enumerate(batch)
-            )
-            vlm_prompt = (
-                "Inspect each attached screenshot in order and extract concrete technical information.\n"
-                f"{_language_rule(lang)}\n"
-                "For EVERY attached image, output one concise bullet block starting with its exact file path:\n"
-                "- `<relative_path>` ([MM:SS]) | STATUS: INFORMATIVE or SKIP\n"
-                "  - Mark STATUS: SKIP if the frame is a black transition mask, wipe animation, or pure talking-head with no slide/diagram/UI/code.\n"
-                "  - If INFORMATIVE, transcribe visible slide titles, diagrams/arrows, exact code/CLI commands, UI labels, and metrics.\n\n"
-                f"Video Title: {video.title}\n"
-                f"Attached frames:\n{frame_lines}"
-            )
-            batch_files = [out_dir_resolved / f.relative_path for f in batch]
-            batch_text = run_opencode_prompt(
-                prompt=vlm_prompt,
-                model=vlm_model,
-                cwd=out_dir_resolved,
-                files=batch_files,
-                timeout=180,
-            )
-            visual_notes.append(batch_text)
-            if cache is not None:
-                cache.set_json(video.video_id, batch_cache_key, {"text": batch_text})
+        if uncached:
+            vlm_t0 = time.monotonic()
+
+            def _run_vlm_batch(
+                pos: int, batch: list[ExtractedFrame], batch_cache_key: str
+            ) -> tuple[int, str]:
+                frame_lines = "\n".join(
+                    f"{idx + 1}. File `{f.relative_path}` | Timestamp [{_format_ts(f.timestamp_seconds)}] | Chapter/Hint: {f.caption}"
+                    for idx, f in enumerate(batch)
+                )
+                vlm_prompt = (
+                    "Inspect each attached screenshot in order and extract concrete technical information.\n"
+                    f"{_language_rule(lang)}\n"
+                    "For EVERY attached image, output one concise bullet block starting with its exact file path:\n"
+                    "- `<relative_path>` ([MM:SS]) | STATUS: INFORMATIVE or SKIP\n"
+                    "  - Mark STATUS: SKIP if the frame is a black transition mask, wipe animation, or pure talking-head with no slide/diagram/UI/code.\n"
+                    "  - If INFORMATIVE, transcribe visible slide titles, diagrams/arrows, exact code/CLI commands, UI labels, and metrics.\n\n"
+                    f"Video Title: {video.title}\n"
+                    f"Attached frames:\n{frame_lines}"
+                )
+                batch_files = [out_dir_resolved / f.relative_path for f in batch]
+                try:
+                    batch_text = run_opencode_prompt(
+                        prompt=vlm_prompt,
+                        model=vlm_model,
+                        cwd=out_dir_resolved,
+                        files=batch_files,
+                        timeout=180,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    if progress:
+                        print(
+                            f"Warning: {video.video_id} VLM batch {pos + 1}/{len(batches)} failed: {exc}",
+                            file=sys.stderr,
+                        )
+                    return pos, f"- [VLM batch {pos + 1} unavailable: {exc}]"
+                if cache is not None:
+                    cache.set_json(video.video_id, batch_cache_key, {"text": batch_text})
+                return pos, batch_text
+
+            workers = max(1, min(vlm_workers, len(uncached)))
+            if workers == 1:
+                for pos, _offset, batch, bkey in uncached:
+                    r_pos, text = _run_vlm_batch(pos, batch, bkey)
+                    notes_by_pos[r_pos] = text
+            else:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = [
+                        pool.submit(_run_vlm_batch, pos, batch, bkey)
+                        for pos, _offset, batch, bkey in uncached
+                    ]
+                    for fut in as_completed(futures):
+                        r_pos, text = fut.result()
+                        notes_by_pos[r_pos] = text
+
+            if progress:
+                print(
+                    f"[yt2md] {video.video_id}: VLM {len(uncached)}/{len(batches)} batch(es) in {time.monotonic() - vlm_t0:.1f}s",
+                    file=sys.stderr,
+                )
+
+        visual_notes = [notes_by_pos[pos] for pos in range(len(batches)) if pos in notes_by_pos]
 
     visual_section = (
         "\n\n".join(visual_notes)
@@ -285,7 +342,8 @@ def analyze_video_with_opencode(
         "1. Start directly with `### 1. ...` numbered subsections (do NOT repeat the video title as H1/H2).\n"
         "2. Cover EVERY chapter/major section across the whole timeline; never truncate or skip the ending.\n"
         "3. Embed informative frames INLINE directly inside the exact section where that slide/UI/diagram is discussed "
-        "using `![MM:SS - Açıklama](assets/...)`. Omit frames marked `STATUS: SKIP`.\n"
+        "using `![MM:SS - Açıklama](assets/...)`. Embed each available frame path AT MOST ONCE across the entire document; "
+        "never repeat the same image path in multiple sections, and omit frames marked `STATUS: SKIP`.\n"
         "4. Put real shell/CLI commands or code in ```bash / ```python blocks, and natural-language chat prompts in ```text blocks "
         "(never put conversational sentences inside ```bash).\n"
         "5. Reconstruct key architectures/workflows into valid ```mermaid blocks (quote labels with parentheses/special chars, e.g. `A[\"Label (Info)\"]`).\n"
@@ -301,12 +359,13 @@ def analyze_video_with_opencode(
     )
 
     used_synth = synth_model
+    synth_t0 = time.monotonic()
     try:
         raw_output = run_opencode_prompt(
             prompt=synth_prompt,
             model=used_synth,
             cwd=out_dir_resolved,
-            timeout=300,
+            timeout=synth_timeout,
         )
     except Exception:
         if used_synth == vlm_model:
@@ -316,7 +375,12 @@ def analyze_video_with_opencode(
             prompt=synth_prompt,
             model=used_synth,
             cwd=out_dir_resolved,
-            timeout=300,
+            timeout=synth_timeout,
+        )
+    if progress:
+        print(
+            f"[yt2md] {video.video_id}: Synth ({used_synth}) in {time.monotonic() - synth_t0:.1f}s",
+            file=sys.stderr,
         )
 
     md_body, _hints, tags = _parse_analysis_tail_json(raw_output)
@@ -338,6 +402,7 @@ def synthesize_videos_with_opencode(
     out_dir: Path,
     synth_model: str = DEFAULT_SYNTH_MODEL,
     output_language: str | None = None,
+    cache: LocalCache | None = None,
 ) -> str | None:
     """Produce a semantic cross-video synthesis via OpenCode NVIDIA NIM."""
     if len(videos) < 2 or not is_opencode_available():
@@ -358,6 +423,13 @@ def synthesize_videos_with_opencode(
             summaries.append(
                 f"### Video: {v.title} ({v.video_id}) - {v.canonical_url}\n{body[:4000]}"
             )
+        batch_fp = compute_fingerprint(synth_model, lang, str(batch_idx or 0), *summaries)
+        cache_key = f"opencode_map_{batch_fp}"
+        if cache is not None:
+            cached = cache.get_json("_cross", cache_key)
+            if cached and cached.get("text"):
+                return str(cached["text"])
+
         scope = f"Batch {batch_idx} of " if batch_idx is not None else ""
         prompt = (
             f"Synthesize this {scope}YouTube video group into a unified Markdown knowledge report. "
@@ -366,18 +438,31 @@ def synthesize_videos_with_opencode(
             "2) Complementary or Contrasting Approaches, 3) Recommended Learning Path / Takeaways.\n\n"
             + "\n\n".join(summaries)
         )
-        return run_opencode_prompt(prompt=prompt, model=synth_model, cwd=cwd_resolved, timeout=300)
+        out = run_opencode_prompt(prompt=prompt, model=synth_model, cwd=cwd_resolved, timeout=450)
+        if cache is not None and out:
+            cache.set_json("_cross", cache_key, {"text": out})
+        return out
 
     if len(videos) <= 10:
         return _summarize_batch(videos) or None
 
     mapped: list[str] = []
     for idx in range(0, len(videos), 8):
-        part = _summarize_batch(videos[idx : idx + 8], batch_idx=(idx // 8) + 1)
-        if part:
-            mapped.append(part)
+        try:
+            part = _summarize_batch(videos[idx : idx + 8], batch_idx=(idx // 8) + 1)
+            if part:
+                mapped.append(part)
+        except Exception as exc:  # noqa: BLE001
+            print(f"Warning: OpenCode Map batch {(idx // 8) + 1} failed: {exc}", file=sys.stderr)
     if not mapped:
         return None
+
+    reduce_fp = compute_fingerprint(synth_model, lang, "reduce", *mapped)
+    reduce_key = f"opencode_reduce_{reduce_fp}"
+    if cache is not None:
+        cached_reduce = cache.get_json("_cross", reduce_key)
+        if cached_reduce and cached_reduce.get("text"):
+            return str(cached_reduce["text"])
 
     reduce_prompt = (
         f"Perform the final Reduce synthesis across {len(videos)} YouTube videos "
@@ -386,7 +471,13 @@ def synthesize_videos_with_opencode(
         "and a unified learning roadmap.\n\n"
         + "\n\n---\n\n".join(mapped)
     )
-    return run_opencode_prompt(prompt=reduce_prompt, model=synth_model, cwd=cwd_resolved, timeout=300) or None
+    final_text = (
+        run_opencode_prompt(prompt=reduce_prompt, model=synth_model, cwd=cwd_resolved, timeout=450)
+        or ""
+    )
+    if cache is not None and final_text:
+        cache.set_json("_cross", reduce_key, {"text": final_text})
+    return final_text or None
 
 
 def is_gemini_available() -> bool:
@@ -582,6 +673,7 @@ def synthesize_videos_with_gemini(
     analyses: dict[str, AnalysisResult],
     model: str = "gemini-4-hydrogen",
     output_language: str | None = None,
+    cache: LocalCache | None = None,
 ) -> str | None:
     """Produce a semantic cross-video synthesis (direct for <=10 videos, Map-Reduce for 10+)."""
     if len(videos) < 2 or not is_gemini_available():
@@ -602,6 +694,13 @@ def synthesize_videos_with_gemini(
             summaries.append(
                 f"### Video: {v.title} ({v.video_id}) - {v.canonical_url}\n{body[:4000]}"
             )
+        batch_fp = compute_fingerprint(model, str(output_language or ""), str(batch_idx or 0), *summaries)
+        cache_key = f"gemini_map_{batch_fp}"
+        if cache is not None:
+            cached = cache.get_json("_cross", cache_key)
+            if cached and cached.get("text"):
+                return str(cached["text"])
+
         scope_label = f"Batch {batch_idx} of " if batch_idx is not None else ""
         lang_hint = (
             f" Write the synthesis in '{output_language}'."
@@ -618,7 +717,10 @@ def synthesize_videos_with_gemini(
             model=model,
             input=[{"type": "text", "text": prompt}],
         )
-        return (getattr(interaction, "output_text", None) or "").strip()
+        out = (getattr(interaction, "output_text", None) or "").strip()
+        if cache is not None and out:
+            cache.set_json("_cross", cache_key, {"text": out})
+        return out
 
     if len(videos) <= 10:
         text = _summarize_batch(videos)
@@ -628,12 +730,22 @@ def synthesize_videos_with_gemini(
     mapped_summaries: list[str] = []
     for idx in range(0, len(videos), batch_size):
         batch = videos[idx : idx + batch_size]
-        batch_text = _summarize_batch(batch, batch_idx=(idx // batch_size) + 1)
-        if batch_text:
-            mapped_summaries.append(batch_text)
+        try:
+            batch_text = _summarize_batch(batch, batch_idx=(idx // batch_size) + 1)
+            if batch_text:
+                mapped_summaries.append(batch_text)
+        except Exception as exc:  # noqa: BLE001
+            print(f"Warning: Gemini Map batch {(idx // batch_size) + 1} failed: {exc}", file=sys.stderr)
 
     if not mapped_summaries:
         return None
+
+    reduce_fp = compute_fingerprint(model, str(output_language or ""), "reduce", *mapped_summaries)
+    reduce_key = f"gemini_reduce_{reduce_fp}"
+    if cache is not None:
+        cached_reduce = cache.get_json("_cross", reduce_key)
+        if cached_reduce and cached_reduce.get("text"):
+            return str(cached_reduce["text"])
 
     reduce_prompt = (
         f"You are performing the final Reduce synthesis across {len(videos)} YouTube videos "
@@ -647,4 +759,6 @@ def synthesize_videos_with_gemini(
         input=[{"type": "text", "text": reduce_prompt}],
     )
     final_text = (getattr(final_interaction, "output_text", None) or "").strip()
+    if cache is not None and final_text:
+        cache.set_json("_cross", reduce_key, {"text": final_text})
     return final_text or None

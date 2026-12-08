@@ -8,7 +8,7 @@
 - [x] **T-005**: Implement CLI entry point (`src/youtube_to_md/cli.py`) supporting single URL, multiple URLs, `--url-file`, `--fixture-dir`, `--out-dir`, `--dry-run`.
 - [x] **T-006**: Add deterministic local fixtures (`tests/fixtures/`) and offline `unittest` suite (`tests/test_cli_offline.py`, 6 tests).
 - [x] **T-007**: Add ASCII double-click Windows launchers in `baslaticilar/` (`run-offline-tests.cmd`, `demo-fixture-run.cmd`, `convert-url.cmd`, `convert-visual-code.cmd`).
-- [x] **T-008**: Run offline test suite and live CLI smoke test (verified 2025-12-05 on `aircAruvnKk` + `IHZwWFHWa-w`; updated 2026-12-08 with 21/21 offline tests passing).
+- [x] **T-008**: Run offline test suite and live CLI smoke test (verified 2025-12-05 on `aircAruvnKk` + `IHZwWFHWa-w`; 38/38 offline tests passing on 2026-12-08).
 
 ## Slice 2: Metadata, Cache, Hybrid Transcription, Gemini & Frames (`274c3d3`)
 - [x] **T-101**: Playlist URL expansion via `yt-dlp --flat-playlist` and metadata/chapter extraction (`src/youtube_to_md/metadata.py`, `src/youtube_to_md/cache.py`). *(Code & offline tests done; live playlist batch E2E still open.)*
@@ -26,8 +26,14 @@
 - [x] **T-203**: Smart `+4s` chapter settled offset & even sampling (`--max-frames`), inline frame dedup, Turkish ASCII `slugify_ascii()`, Turkish UI headings, `<details>` full transcript (`--no-full-transcript`), and `tests/test_slice4_offline.py` (5 tests).
 - [x] **T-204**: Live Slice 4 E2E verification on OpenCode NVIDIA NIM (`FLSmKg4qhlA` and Avenox `i4B--5r-K-4` on 2026-12-08).
 
+## Slice 5: Performance, Resilience, SponsorBlock, dHash & Vault Linking
+- [x] **T-302**: Add HTTP 429/502/503/504/timeout exponential backoff+jitter retries in `src/youtube_to_md/opencode_runner.py`, partial VLM batch error isolation, and `synth_timeout=450` in `src/youtube_to_md/analyzer.py`.
+- [x] **T-303**: Add thread-safe atomic `LocalCache.set_json`, fingerprinted cache keys (`compute_fingerprint`), Map-Reduce `_cross` caching, parallel `ffmpeg -ss` (`--frame-workers`) + disk PNG reuse, `stream_url` reuse (`_pick_720p_stream_url`), parallel VLM batching (`--vlm-workers`), bounded multi-video `--workers`, auto `--max-frames` (`10..16` for chapters), and `ffmpeg` 9x8 dHash frame deduplication (`deduplicate_frames`, `--no-dedup-frames`).
+- [x] **T-305**: Add `--skip-sponsors` SponsorBlock integration (`--sponsorblock-mark`, `SponsorSegment` filtering in `metadata.py`, `transcript.py`, and `frames.py`).
+- [x] **T-306**: Add incremental `--archive-file` (`load_archive_ids`/`append_archive_id`), `--vault-index` wikilink resolution (`load_vault_concepts`), inline frame embed deduplication (`deduplicate_inline_frame_embeds`), Turkish prose spacing cleanup (`clean_turkish_prose`), enhanced `--dry-run` summary, and 17 offline unit tests in `tests/test_slice5_offline.py`.
+
+- [x] **T-307**: Live-verify Slice 5 benchmark (`i4B--5r-K-4` fresh `333.12s` with `--skip-sponsors`, disk-warm `frames=0.7s`, and fully cached re-run `1.22s` on 2026-12-08).
+
 ## Remaining Open Tasks
 - [ ] **T-301**: Run live E2E acceptance for `--expand-playlist` / `--reverse-playlist` and 10+ video Map-Reduce synthesis.
-- [ ] **T-302**: Add HTTP 429 exponential backoff/jitter and rate-limit resilience in `src/youtube_to_md/opencode_runner.py`.
-- [ ] **T-303**: Add concurrent frame extraction / VLM batching, frame caching, and scene-change / perceptual deduplication.
 - [ ] **T-304**: Live-verify `--download-fallback` (unlisted video) and `MarkItDown` fallback paths.

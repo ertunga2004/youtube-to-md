@@ -5,6 +5,9 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -22,9 +25,10 @@ from youtube_to_md.opencode_runner import (
     DEFAULT_VLM_MODEL,
     is_opencode_available,
 )
-from youtube_to_md.cache import LocalCache
+from youtube_to_md.cache import LocalCache, append_archive_id, load_archive_ids
 from youtube_to_md.formatter import (
     FailedVideo,
+    load_vault_concepts,
     note_filename,
     render_cross_video_note,
     render_video_note,
@@ -37,8 +41,10 @@ from youtube_to_md.transcript import (
     VideoData,
     fetch_from_fixture,
     fetch_transcript_with_fallback,
+    filter_sponsor_segments,
 )
 from youtube_to_md.urls import (
+    VideoTarget,
     extract_playlist_url,
     is_playlist_url,
     load_urls_from_file,
@@ -139,8 +145,48 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-frames",
         type=int,
-        default=10,
-        help="Maximum PNG keyframes extracted per video (default: 10).",
+        default=None,
+        help="Maximum PNG keyframes extracted per video (default: auto up to 16 for chaptered videos, else 10).",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=2,
+        help="Maximum concurrent video workers for multi-video runs (default: 2).",
+    )
+    parser.add_argument(
+        "--frame-workers",
+        type=int,
+        default=4,
+        help="Maximum concurrent ffmpeg frame extraction workers per video (default: 4).",
+    )
+    parser.add_argument(
+        "--vlm-workers",
+        type=int,
+        default=3,
+        help="Maximum concurrent OpenCode VLM batch workers per video (default: 3).",
+    )
+    parser.add_argument(
+        "--skip-sponsors",
+        action="store_true",
+        help="Skip SponsorBlock sponsor/selfpromo/interaction segments from transcripts and keyframes.",
+    )
+    parser.add_argument(
+        "--no-dedup-frames",
+        action="store_true",
+        help="Disable perceptual dHash frame deduplication.",
+    )
+    parser.add_argument(
+        "--archive-file",
+        type=Path,
+        default=None,
+        help="Path to processed video ID archive file (skips already archived IDs).",
+    )
+    parser.add_argument(
+        "--vault-index",
+        type=Path,
+        default=None,
+        help="Path to vault concept index Markdown file for wikilink resolution.",
     )
     parser.add_argument(
         "--no-full-transcript",
@@ -246,11 +292,15 @@ def main(argv: list[str] | None = None) -> int:
         else:
             args.out_dir = Path("output")
 
+    archived_ids = load_archive_ids(args.archive_file) if args.archive_file is not None else set()
+
     if args.dry_run:
         print(
             f"Dry-run: {len(raw_inputs)} input(s), out_dir={args.out_dir}, "
             f"mode={args.mode}, vault_preset={args.vault_preset}"
         )
+        planned_count = 0
+        dry_archive_skipped = 0
         for item in raw_inputs:
             pl_url = (
                 item
@@ -263,14 +313,40 @@ def main(argv: list[str] | None = None) -> int:
                     if args.reverse_playlist:
                         pl_urls.reverse()
                     print(f"  [PLAYLIST] {pl_url} -> {len(pl_urls)} video(s)")
+                    for u in pl_urls:
+                        try:
+                            t = parse_video_target(u)
+                            if t.video_id in archived_ids:
+                                dry_archive_skipped += 1
+                            else:
+                                planned_count += 1
+                        except ValueError:
+                            planned_count += 1
                 except RuntimeError as exc:
                     print(f"  [PLAYLIST] {pl_url} (expansion unavailable: {exc})")
+                    planned_count += 1
                 continue
             try:
                 target = parse_video_target(item)
                 print(f"  [VALID] {target.video_id} -> {target.canonical_url}")
+                if target.video_id in archived_ids:
+                    dry_archive_skipped += 1
+                else:
+                    planned_count += 1
             except ValueError as exc:
                 print(f"  [INVALID] {item} -> {exc}")
+
+        if planned_count <= 1:
+            strategy = "single"
+        elif planned_count <= 10:
+            strategy = "direct"
+        else:
+            strategy = "map-reduce"
+        print(
+            f"Dry-run summary: provider={args.llm_provider}, workers={max(1, args.workers)}, "
+            f"skip_sponsors={args.skip_sponsors}, archive_skipped={dry_archive_skipped}, "
+            f"strategy={strategy}"
+        )
         return 0
 
     failures: list[FailedVideo] = []
@@ -313,25 +389,60 @@ def main(argv: list[str] | None = None) -> int:
         and args.fixture_dir is None
     )
 
+    vault_index_path = args.vault_index
+    if vault_index_path is None and args.vault_preset == "bilig":
+        default_bilig_index = Path("c:/bilig/knowledge/index.md")
+        if default_bilig_index.is_file():
+            vault_index_path = default_bilig_index
+    vault_concepts = load_vault_concepts(vault_index_path) if vault_index_path is not None else None
+
     videos: list[VideoData] = []
     analyses: dict[str, AnalysisResult] = {}
     note_paths: dict[str, Path] = {}
     last_lang: str | None = args.language
+    archive_skipped_count = 0
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
-    for raw in expanded_inputs:
+    @dataclass
+    class _VideoOutcome:
+        index: int
+        video: VideoData | None = None
+        analysis: AnalysisResult | None = None
+        note_path: Path | None = None
+        effective_lang: str | None = None
+        failure: FailedVideo | None = None
+
+    valid_jobs: list[tuple[int, str, VideoTarget]] = []
+    ordered_failures: dict[int, FailedVideo] = {}
+
+    for idx, raw in enumerate(expanded_inputs):
         try:
             target = parse_video_target(raw)
         except ValueError as exc:
-            failures.append(FailedVideo(raw_input=raw, video_id=None, error=str(exc)))
+            ordered_failures[idx] = FailedVideo(raw_input=raw, video_id=None, error=str(exc))
             continue
+        if target.video_id in archived_ids:
+            archive_skipped_count += 1
+            continue
+        valid_jobs.append((idx, raw, target))
 
+    def _process_video_job(idx: int, raw: str, target: VideoTarget) -> _VideoOutcome:
+        t0 = time.monotonic()
+        t_tx0 = time.monotonic()
+        video_stream_url = ""
         try:
             if args.fixture_dir is not None:
                 video = fetch_from_fixture(target.video_id, target.canonical_url, args.fixture_dir)
             else:
-                meta = fetch_video_metadata(target.video_id, target.canonical_url, cache=cache)
+                sb_cats = ("sponsor", "selfpromo", "interaction") if args.skip_sponsors else ()
+                meta = fetch_video_metadata(
+                    target.video_id,
+                    target.canonical_url,
+                    cache=cache,
+                    sponsorblock_categories=sb_cats,
+                )
+                video_stream_url = meta.stream_url
                 pref_langs = (args.language,) if args.language else ("tr", "en")
                 video = fetch_transcript_with_fallback(
                     target.video_id,
@@ -343,26 +454,65 @@ def main(argv: list[str] | None = None) -> int:
                     whisper_language=args.language,
                     cache=cache,
                 )
+                if args.skip_sponsors and video.sponsor_segments:
+                    kept_segs, removed_count = filter_sponsor_segments(
+                        video.segments, video.sponsor_segments
+                    )
+                    if removed_count > 0:
+                        video = replace(video, segments=kept_segs)
+                        print(
+                            f"[yt2md] {video.video_id}: SponsorBlock filtered {removed_count} segment(s)",
+                            file=sys.stderr,
+                        )
         except TranscriptFetchError as exc:
-            failures.append(
-                FailedVideo(raw_input=raw, video_id=target.video_id, error=str(exc))
+            return _VideoOutcome(
+                index=idx,
+                failure=FailedVideo(raw_input=raw, video_id=target.video_id, error=str(exc)),
             )
-            continue
+        tx_elapsed = time.monotonic() - t_tx0
 
         effective_lang: str | None = (
             detect_primary_language(video, args.language)
             if args.fixture_dir is None
             else args.language
         )
-        if effective_lang:
-            last_lang = effective_lang
+        effective_max_frames = (
+            args.max_frames
+            if args.max_frames is not None
+            else (min(max(len(video.chapters), 10), 16) if video.chapters else 10)
+        )
 
         analysis: AnalysisResult | None = None
         frames: list[ExtractedFrame] = []
+        frames_elapsed = 0.0
+        llm_elapsed = 0.0
+
+        def _safe_extract(hints: Any = None) -> list[ExtractedFrame]:
+            try:
+                return extract_video_frames(
+                    video,
+                    args.out_dir,
+                    hints=hints,
+                    max_frames=effective_max_frames,
+                    max_workers=max(1, args.frame_workers),
+                    force=args.no_cache,
+                    stream_url=video_stream_url or None,
+                    sponsor_segments=video.sponsor_segments or None,
+                    dedup=not args.no_dedup_frames,
+                )
+            except Exception as exc:  # noqa: BLE001
+                print(
+                    f"Warning: Frame extraction skipped for {video.video_id}: {exc}",
+                    file=sys.stderr,
+                )
+                return []
 
         if effective_provider == "opencode":
             if should_extract_frames:
-                frames = extract_video_frames(video, args.out_dir, max_frames=args.max_frames)
+                t_f0 = time.monotonic()
+                frames = _safe_extract()
+                frames_elapsed = time.monotonic() - t_f0
+            t_l0 = time.monotonic()
             try:
                 analysis = analyze_video_with_opencode(
                     video,
@@ -373,13 +523,16 @@ def main(argv: list[str] | None = None) -> int:
                     synth_model=args.synth_model,
                     cache=cache,
                     output_language=effective_lang,
+                    vlm_workers=max(1, args.vlm_workers),
                 )
             except Exception as exc:  # noqa: BLE001
                 print(
                     f"Warning: OpenCode analysis skipped for {video.video_id}: {exc}",
                     file=sys.stderr,
                 )
+            llm_elapsed = time.monotonic() - t_l0
         elif effective_provider == "gemini":
+            t_l0 = time.monotonic()
             try:
                 analysis = analyze_video_with_gemini(
                     video,
@@ -394,16 +547,16 @@ def main(argv: list[str] | None = None) -> int:
                     f"Warning: Gemini analysis skipped for {video.video_id}: {exc}",
                     file=sys.stderr,
                 )
+            llm_elapsed = time.monotonic() - t_l0
             if should_extract_frames:
+                t_f0 = time.monotonic()
                 hints = analysis.keyframes if analysis else None
-                frames = extract_video_frames(
-                    video, args.out_dir, hints=hints, max_frames=args.max_frames
-                )
+                frames = _safe_extract(hints=hints)
+                frames_elapsed = time.monotonic() - t_f0
         elif should_extract_frames:
-            frames = extract_video_frames(video, args.out_dir, max_frames=args.max_frames)
-
-        if analysis is not None:
-            analyses[video.video_id] = analysis
+            t_f0 = time.monotonic()
+            frames = _safe_extract()
+            frames_elapsed = time.monotonic() - t_f0
 
         include_full_tx = (
             not args.no_full_transcript
@@ -421,10 +574,61 @@ def main(argv: list[str] | None = None) -> int:
                 vault_preset=args.vault_preset,
                 ui_language=effective_lang,
                 include_full_transcript=include_full_tx,
+                vault_concepts=vault_concepts,
             ),
         )
-        videos.append(video)
-        note_paths[video.video_id] = out_path
+        if args.archive_file is not None:
+            append_archive_id(args.archive_file, video.video_id)
+
+        total_elapsed = time.monotonic() - t0
+        if args.fixture_dir is None:
+            print(
+                f"[yt2md] {video.video_id} done in {total_elapsed:.1f}s "
+                f"(meta/tx={tx_elapsed:.1f}s, frames={frames_elapsed:.1f}s, llm={llm_elapsed:.1f}s)",
+                file=sys.stderr,
+            )
+
+        return _VideoOutcome(
+            index=idx,
+            video=video,
+            analysis=analysis,
+            note_path=out_path,
+            effective_lang=effective_lang,
+        )
+
+    outcomes_by_idx: dict[int, _VideoOutcome] = {}
+    video_workers = max(1, args.workers)
+    if len(valid_jobs) > 1 and args.fixture_dir is None and video_workers > 1:
+        with ThreadPoolExecutor(max_workers=min(video_workers, len(valid_jobs))) as pool:
+            futures = [
+                pool.submit(_process_video_job, idx, raw, target)
+                for idx, raw, target in valid_jobs
+            ]
+            for fut in as_completed(futures):
+                outcome = fut.result()
+                outcomes_by_idx[outcome.index] = outcome
+    else:
+        for idx, raw, target in valid_jobs:
+            outcome = _process_video_job(idx, raw, target)
+            outcomes_by_idx[outcome.index] = outcome
+
+    for idx in range(len(expanded_inputs)):
+        if idx in ordered_failures:
+            failures.append(ordered_failures[idx])
+            continue
+        outcome = outcomes_by_idx.get(idx)
+        if outcome is None:
+            continue
+        if outcome.failure is not None:
+            failures.append(outcome.failure)
+            continue
+        if outcome.video is not None and outcome.note_path is not None:
+            videos.append(outcome.video)
+            note_paths[outcome.video.video_id] = outcome.note_path
+            if outcome.analysis is not None:
+                analyses[outcome.video.video_id] = outcome.analysis
+            if outcome.effective_lang:
+                last_lang = outcome.effective_lang
 
     semantic_synthesis: str | None = None
     if effective_provider == "opencode" and len(videos) >= 2:
@@ -435,13 +639,18 @@ def main(argv: list[str] | None = None) -> int:
                 out_dir=args.out_dir,
                 synth_model=args.synth_model,
                 output_language=last_lang,
+                cache=cache,
             )
         except Exception as exc:  # noqa: BLE001
             print(f"Warning: OpenCode cross-video synthesis skipped: {exc}", file=sys.stderr)
     elif effective_provider == "gemini" and len(videos) >= 2:
         try:
             semantic_synthesis = synthesize_videos_with_gemini(
-                videos, analyses, model=args.model, output_language=last_lang
+                videos,
+                analyses,
+                model=args.model,
+                output_language=last_lang,
+                cache=cache,
             )
         except Exception as exc:  # noqa: BLE001
             print(f"Warning: Gemini cross-video synthesis skipped: {exc}", file=sys.stderr)
@@ -462,14 +671,20 @@ def main(argv: list[str] | None = None) -> int:
             ),
         )
         print(
-            f"Completed: {len(videos)} succeeded, {len(failures)} failed. "
+            f"Completed: {len(videos)} succeeded, {len(failures)} failed"
+            f"{f', {archive_skipped_count} archived' if archive_skipped_count else ''}. "
             f"Cross-video note: {cross_path}"
         )
-    else:
+    elif note_paths:
         single_note = next(iter(note_paths.values()))
         print(
-            f"Completed: {len(videos)} succeeded, {len(failures)} failed. "
+            f"Completed: {len(videos)} succeeded, {len(failures)} failed"
+            f"{f', {archive_skipped_count} archived' if archive_skipped_count else ''}. "
             f"Note: {single_note}"
+        )
+    else:
+        print(
+            f"Completed: 0 succeeded, 0 failed, {archive_skipped_count} skipped (archive)."
         )
 
     if not videos and failures:

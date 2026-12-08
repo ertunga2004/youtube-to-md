@@ -1,4 +1,4 @@
-"""Video metadata and playlist expansion via yt-dlp with graceful fallback."""
+"""Video metadata, SponsorBlock markers, and playlist expansion via yt-dlp."""
 
 from __future__ import annotations
 
@@ -6,10 +6,10 @@ import json
 import shutil
 import subprocess
 import sys
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from youtube_to_md.cache import LocalCache
+from youtube_to_md.cache import LocalCache, compute_fingerprint
 
 
 @dataclass(frozen=True)
@@ -17,6 +17,15 @@ class ChapterInfo:
     """A YouTube video chapter marker."""
 
     title: str
+    start_seconds: float
+    end_seconds: float
+
+
+@dataclass(frozen=True)
+class SponsorSegment:
+    """A SponsorBlock interval identified for a video."""
+
+    category: str
     start_seconds: float
     end_seconds: float
 
@@ -33,6 +42,8 @@ class VideoMetadata:
     chapters: list[ChapterInfo] = field(default_factory=list)
     is_live_or_unavailable: bool = False
     source_kind: str = "fallback"
+    sponsor_segments: list[SponsorSegment] = field(default_factory=list)
+    stream_url: str = ""
 
 
 def _find_yt_dlp_cmd() -> list[str] | None:
@@ -47,8 +58,90 @@ def _find_yt_dlp_cmd() -> list[str] | None:
     return [sys.executable, "-m", "yt_dlp"]
 
 
+def _pick_720p_stream_url(payload: dict[str, Any]) -> str:
+    """Extract the best direct HTTP video/combined stream URL (height <= 720, preferring mp4)."""
+    formats = payload.get("formats")
+    best_score: tuple[int, int, int, float] | None = None
+    best_url = ""
+
+    if isinstance(formats, list):
+        for fmt in formats:
+            if not isinstance(fmt, dict):
+                continue
+            url = str(fmt.get("url") or "").strip()
+            if not url.startswith(("http://", "https://")):
+                continue
+            vcodec = str(fmt.get("vcodec") or "").strip().lower()
+            ext = str(fmt.get("ext") or "").strip().lower()
+            if vcodec == "none" or ext == "mhtml":
+                continue
+
+            raw_height = fmt.get("height")
+            if raw_height is not None:
+                try:
+                    height = int(raw_height)
+                except (TypeError, ValueError):
+                    continue
+                if height <= 0 or height > 720:
+                    continue
+                has_bounded_height = 1
+            else:
+                height = 0
+                has_bounded_height = 0
+
+            protocol = str(fmt.get("protocol") or "").strip().lower()
+            is_direct_http = 1 if protocol in {"", "http", "https"} else 0
+            is_mp4 = 1 if ext == "mp4" else 0
+            tbr = float(fmt.get("tbr") or 0.0)
+            score = (has_bounded_height, is_direct_http, is_mp4, height + min(tbr, 9999.0) / 10000.0)
+            if best_score is None or score > best_score:
+                best_score = score
+                best_url = url
+
+    if best_url:
+        return best_url
+
+    top_url = str(payload.get("url") or "").strip()
+    if top_url.startswith(("http://", "https://")):
+        raw_h = payload.get("height")
+        if raw_h is None:
+            return top_url
+        try:
+            if int(raw_h) <= 720:
+                return top_url
+        except (TypeError, ValueError):
+            pass
+    return ""
+
+
+def _parse_sponsor_category(raw_cat: Any, title: str) -> str:
+    cat = str(raw_cat or "").strip().lower()
+    if cat:
+        return cat
+    lowered = title.lower()
+    if ":" in lowered:
+        return lowered.split(":", 1)[1].strip() or "sponsor"
+    return "sponsor"
+
+
 def parse_yt_dlp_metadata(video_id: str, payload: dict[str, Any]) -> VideoMetadata:
-    """Parse a yt-dlp --dump-json dict into VideoMetadata."""
+    """Parse a yt-dlp --dump-json dict into VideoMetadata, separating SponsorBlock segments."""
+    sponsor_segments: list[SponsorSegment] = []
+    seen_sponsors: set[tuple[str, float, float]] = set()
+
+    for sb in payload.get("sponsorblock_chapters") or []:
+        if not isinstance(sb, dict):
+            continue
+        start_s = float(sb.get("start_time") or 0.0)
+        end_s = float(sb.get("end_time") or 0.0)
+        if end_s <= start_s:
+            continue
+        cat = _parse_sponsor_category(sb.get("category"), str(sb.get("title") or ""))
+        key = (cat, round(start_s, 3), round(end_s, 3))
+        if key not in seen_sponsors:
+            seen_sponsors.add(key)
+            sponsor_segments.append(SponsorSegment(category=cat, start_seconds=start_s, end_seconds=end_s))
+
     raw_chapters = payload.get("chapters") or []
     chapters: list[ChapterInfo] = []
     for ch in raw_chapters:
@@ -57,11 +150,24 @@ def parse_yt_dlp_metadata(video_id: str, payload: dict[str, Any]) -> VideoMetada
         title = str(ch.get("title") or "").strip()
         if not title:
             continue
+        start_s = float(ch.get("start_time") or 0.0)
+        end_s = float(ch.get("end_time") or 0.0)
+        is_sb = title.lower().startswith("[sponsorblock]") or bool(ch.get("category"))
+        if is_sb:
+            if end_s > start_s:
+                cat = _parse_sponsor_category(ch.get("category"), title)
+                key = (cat, round(start_s, 3), round(end_s, 3))
+                if key not in seen_sponsors:
+                    seen_sponsors.add(key)
+                    sponsor_segments.append(
+                        SponsorSegment(category=cat, start_seconds=start_s, end_seconds=end_s)
+                    )
+            continue
         chapters.append(
             ChapterInfo(
                 title=title,
-                start_seconds=float(ch.get("start_time") or 0.0),
-                end_seconds=float(ch.get("end_time") or 0.0),
+                start_seconds=start_s,
+                end_seconds=end_s,
             )
         )
 
@@ -73,6 +179,7 @@ def parse_yt_dlp_metadata(video_id: str, payload: dict[str, Any]) -> VideoMetada
     title = str(payload.get("title") or "").strip() or f"YouTube Video {video_id}"
     duration = float(payload.get("duration") or 0.0)
     upload_date = str(payload.get("upload_date") or "").strip()
+    stream_url = _pick_720p_stream_url(payload)
 
     return VideoMetadata(
         video_id=video_id,
@@ -82,6 +189,8 @@ def parse_yt_dlp_metadata(video_id: str, payload: dict[str, Any]) -> VideoMetada
         upload_date=upload_date,
         chapters=chapters,
         source_kind="yt-dlp",
+        sponsor_segments=sponsor_segments,
+        stream_url=stream_url,
     )
 
 
@@ -89,10 +198,18 @@ def fetch_video_metadata(
     video_id: str,
     canonical_url: str,
     cache: LocalCache | None = None,
+    sponsorblock_categories: tuple[str, ...] = (),
 ) -> VideoMetadata:
     """Fetch video metadata via cache or yt-dlp; falls back to minimal metadata."""
+    cleaned_cats = tuple(c.strip().lower() for c in sponsorblock_categories if c and c.strip())
+    cache_key = (
+        f"metadata_sb_{compute_fingerprint(*sorted(cleaned_cats))}"
+        if cleaned_cats
+        else "metadata"
+    )
+
     if cache is not None:
-        cached = cache.get_json(video_id, "metadata")
+        cached = cache.get_json(video_id, cache_key)
         if cached is not None:
             chapters = [
                 ChapterInfo(
@@ -102,6 +219,14 @@ def fetch_video_metadata(
                 )
                 for c in cached.get("chapters", [])
             ]
+            sponsors = [
+                SponsorSegment(
+                    category=str(s.get("category", "sponsor")),
+                    start_seconds=float(s.get("start_seconds", 0.0)),
+                    end_seconds=float(s.get("end_seconds", 0.0)),
+                )
+                for s in cached.get("sponsor_segments", [])
+            ]
             return VideoMetadata(
                 video_id=video_id,
                 title=str(cached.get("title") or f"YouTube Video {video_id}"),
@@ -110,6 +235,8 @@ def fetch_video_metadata(
                 upload_date=str(cached.get("upload_date") or ""),
                 chapters=chapters,
                 source_kind=str(cached.get("source_kind") or "cache"),
+                sponsor_segments=sponsors,
+                stream_url="",
             )
 
     cmd_prefix = _find_yt_dlp_cmd()
@@ -122,7 +249,11 @@ def fetch_video_metadata(
             source_kind="fallback",
         )
 
-    cmd = [*cmd_prefix, "--dump-json", "--skip-download", "--no-warnings", canonical_url]
+    cmd = [*cmd_prefix, "--dump-json", "--skip-download", "--no-warnings"]
+    if cleaned_cats:
+        cmd.extend(["--sponsorblock-mark", ",".join(cleaned_cats)])
+    cmd.append(canonical_url)
+
     try:
         proc = subprocess.run(
             cmd,
@@ -137,7 +268,9 @@ def fetch_video_metadata(
             payload = json.loads(first_line)
             meta = parse_yt_dlp_metadata(video_id, payload)
             if cache is not None:
-                cache.set_json(video_id, "metadata", meta)
+                cache_payload = asdict(meta)
+                cache_payload.pop("stream_url", None)
+                cache.set_json(video_id, cache_key, cache_payload)
             return meta
     except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
         pass

@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from youtube_to_md.cache import LocalCache
-    from youtube_to_md.metadata import ChapterInfo, VideoMetadata
+    from youtube_to_md.metadata import ChapterInfo, SponsorSegment, VideoMetadata
 
 
 @dataclass(frozen=True)
@@ -36,6 +36,7 @@ class VideoData:
     transcript_status: str = "available"
     source_kind: str = "live"
     chapters: list["ChapterInfo"] = field(default_factory=list)
+    sponsor_segments: list["SponsorSegment"] = field(default_factory=list)
 
 
 class TranscriptFetchError(RuntimeError):
@@ -192,6 +193,25 @@ def fetch_via_markitdown(canonical_url: str) -> list[TranscriptSegment]:
     return segments
 
 
+def filter_sponsor_segments(
+    segments: list[TranscriptSegment],
+    sponsor_segments: list["SponsorSegment"],
+) -> tuple[list[TranscriptSegment], int]:
+    """Drop transcript segments whose midpoint falls inside any SponsorBlock interval."""
+    if not sponsor_segments:
+        return list(segments), 0
+
+    kept: list[TranscriptSegment] = []
+    removed = 0
+    for seg in segments:
+        midpoint = seg.start_seconds + seg.duration_seconds / 2.0
+        if any(sp.start_seconds <= midpoint <= sp.end_seconds for sp in sponsor_segments):
+            removed += 1
+        else:
+            kept.append(seg)
+    return kept, removed
+
+
 def fetch_transcript_with_fallback(
     video_id: str,
     canonical_url: str,
@@ -207,6 +227,7 @@ def fetch_transcript_with_fallback(
     channel = metadata.channel if metadata else "YouTube"
     duration = metadata.duration_seconds if metadata else 0.0
     chapters = list(metadata.chapters) if metadata else []
+    sponsor_segments = list(metadata.sponsor_segments) if metadata else []
 
     if cache is not None and backend == "auto":
         cached = cache.get_json(video_id, "transcript")
@@ -231,6 +252,7 @@ def fetch_transcript_with_fallback(
                     transcript_status="available",
                     source_kind=str(cached.get("source_kind", "cache")),
                     chapters=chapters,
+                    sponsor_segments=sponsor_segments,
                 )
 
     errors: list[str] = []
@@ -290,4 +312,5 @@ def fetch_transcript_with_fallback(
         transcript_status="available",
         source_kind=source_kind,
         chapters=chapters,
+        sponsor_segments=sponsor_segments,
     )

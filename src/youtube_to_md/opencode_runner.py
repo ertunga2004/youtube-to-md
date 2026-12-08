@@ -4,13 +4,35 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 DEFAULT_VLM_MODEL = "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b"
 DEFAULT_SYNTH_MODEL = "nvidia/nvidia/nemotron-3-ultra-550b-a55b"
 _NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
+
+_TRANSIENT_MARKERS = (
+    "429",
+    "rate limit",
+    "rate_limit",
+    "too many requests",
+    "502",
+    "503",
+    "504",
+    "timeout",
+    "timed out",
+    "connection",
+    "empty or incomplete",
+    "temporarily unavailable",
+    "service unavailable",
+)
+
+
+class _SecurityViolationError(RuntimeError):
+    """Non-retryable error raised on unexpected tool events or policy violations."""
 
 
 def find_opencode_executable() -> str | None:
@@ -74,12 +96,15 @@ def _build_isolated_env() -> dict[str, str]:
     return env
 
 
-def _parse_opencode_json_output(stdout: str, returncode: int) -> str:
+def _parse_opencode_json_output(stdout: str, returncode: int, stderr: str = "") -> str:
     """Parse JSONL events from OpenCode stdout and return combined text output."""
     if returncode != 0:
-        raise RuntimeError(
-            f"OpenCode CLI exited with code {returncode}."
-        )
+        snippet = " ".join((stderr or "").strip().split())[:240]
+        if not snippet and stdout:
+            snippet = " ".join(stdout.strip().splitlines()[-1].split())[:240]
+        if snippet:
+            raise RuntimeError(f"OpenCode CLI exited with code {returncode}: {snippet}")
+        raise RuntimeError(f"OpenCode CLI exited with code {returncode}.")
 
     events: list[dict] = []
     for line in stdout.splitlines():
@@ -103,7 +128,9 @@ def _parse_opencode_json_output(stdout: str, returncode: int) -> str:
         or (isinstance(ev.get("part"), dict) and ev["part"].get("type") == "tool")
         for ev in events
     ):
-        raise RuntimeError("Unexpected tool event in context-only OpenCode execution.")
+        raise _SecurityViolationError(
+            "Unexpected tool event in context-only OpenCode execution."
+        )
 
     texts = [
         str(ev.get("part", {}).get("text", ""))
@@ -121,14 +148,28 @@ def _parse_opencode_json_output(stdout: str, returncode: int) -> str:
     return combined
 
 
+def _is_transient_error(exc: Exception) -> bool:
+    """Return True if an exception represents a retryable transient failure."""
+    if isinstance(exc, _SecurityViolationError):
+        return False
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return True
+    if isinstance(exc, RuntimeError):
+        msg = str(exc).lower()
+        return any(marker in msg for marker in _TRANSIENT_MARKERS)
+    return False
+
+
 def run_opencode_prompt(
     prompt: str,
     model: str,
     cwd: Path,
     files: list[Path] | None = None,
     timeout: int = 300,
+    max_retries: int = 3,
+    backoff_base: float = 2.0,
 ) -> str:
-    """Execute a context-only prompt on OpenCode using an nvidia/* model."""
+    """Execute a context-only prompt on OpenCode using an nvidia/* model with transient retries."""
     cleaned_model = model.strip()
     if not cleaned_model.startswith("nvidia/") or not cleaned_model[len("nvidia/") :].strip():
         raise ValueError(
@@ -170,15 +211,27 @@ def run_opencode_prompt(
     argv.append(prompt)
 
     env = _build_isolated_env()
-    proc = subprocess.run(
-        argv,
-        cwd=str(cwd_resolved),
-        env=env,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=timeout,
-        check=False,
-    )
-    return _parse_opencode_json_output(proc.stdout, proc.returncode)
+    retries = max(0, max_retries)
+    for attempt in range(retries + 1):
+        try:
+            proc = subprocess.run(
+                argv,
+                cwd=str(cwd_resolved),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=timeout,
+                check=False,
+            )
+            return _parse_opencode_json_output(
+                proc.stdout, proc.returncode, stderr=proc.stderr
+            )
+        except Exception as exc:
+            if attempt >= retries or not _is_transient_error(exc):
+                raise
+            delay = min(30.0, backoff_base ** attempt) + random.uniform(0.0, 0.25)
+            time.sleep(delay)
+
+    raise RuntimeError("OpenCode invocation failed after retries.")

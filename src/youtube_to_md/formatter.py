@@ -260,6 +260,117 @@ def _extract_knowledge_sections(
     return sections
 
 
+_ASSET_IMAGE_RE = re.compile(r"!\[[^\]]*\]\((assets/[^)\s]+)\)")
+_PROTECTED_SPAN_RE = re.compile(r"(`+[^`]*`+|\]\([^)]*\)|https?://\S+)")
+_TR_COMMA_SPACE_RE = re.compile(r"([A-Za-zÇĞİÖŞÜçğıöşü]),(?=[A-Za-zÇĞİÖŞÜçğıöşü])")
+_VAULT_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\([^)\n]+\)")
+
+
+def deduplicate_inline_frame_embeds(markdown_body: str) -> str:
+    """Remove 2nd+ duplicate inline assets/... image embeds outside fenced code blocks."""
+    seen_paths: set[str] = set()
+    out_lines: list[str] = []
+    in_fence = False
+
+    for line in markdown_body.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+            out_lines.append(line)
+            continue
+
+        if in_fence:
+            out_lines.append(line)
+            continue
+
+        matches = list(_ASSET_IMAGE_RE.finditer(line))
+        if not matches:
+            out_lines.append(line)
+            continue
+
+        new_line = line
+        dropped_any = False
+        for m in reversed(matches):
+            asset_path = m.group(1).replace("\\", "/")
+            if asset_path in seen_paths:
+                new_line = (new_line[: m.start()] + new_line[m.end() :]).strip()
+                dropped_any = True
+            else:
+                seen_paths.add(asset_path)
+
+        if dropped_any and not new_line:
+            continue
+        out_lines.append(new_line)
+
+    collapsed: list[str] = []
+    blank_run = 0
+    in_fence = False
+    for line in out_lines:
+        stripped = line.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+            blank_run = 0
+            collapsed.append(line)
+            continue
+        if in_fence:
+            collapsed.append(line)
+            continue
+        if not stripped:
+            blank_run += 1
+            if blank_run <= 1:
+                collapsed.append(line)
+        else:
+            blank_run = 0
+            collapsed.append(line)
+
+    return "\n".join(collapsed).strip()
+
+
+def clean_turkish_prose(markdown_body: str) -> str:
+    """Normalize missing space after comma in Turkish prose outside code, backticks, and URLs."""
+    out_lines: list[str] = []
+    in_fence = False
+
+    for line in markdown_body.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+            out_lines.append(line)
+            continue
+
+        if in_fence:
+            out_lines.append(line)
+            continue
+
+        parts = _PROTECTED_SPAN_RE.split(line)
+        for idx in range(0, len(parts), 2):
+            parts[idx] = _TR_COMMA_SPACE_RE.sub(r"\1, ", parts[idx])
+        out_lines.append("".join(parts))
+
+    return "\n".join(out_lines)
+
+
+def load_vault_concepts(vault_index_path: Path) -> dict[str, str]:
+    """Parse Markdown link titles from a vault index into casefolded/ASCII lookup keys."""
+    if not vault_index_path.is_file():
+        return {}
+    try:
+        text = vault_index_path.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+
+    concepts: dict[str, str] = {}
+    for raw_title in _VAULT_LINK_RE.findall(text):
+        title = raw_title.strip()
+        if not title or title.startswith("http"):
+            continue
+        concepts.setdefault(title.casefold(), title)
+        slug = slugify_ascii(title)
+        if slug and slug != "video":
+            concepts.setdefault(slug, title)
+    return concepts
+
+
 def write_note_atomic(path: Path, content: str) -> None:
     """Write UTF-8 text atomically using a temporary sibling file."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -276,6 +387,7 @@ def render_video_note(
     vault_preset: str = "none",
     ui_language: str | None = None,
     include_full_transcript: bool = False,
+    vault_concepts: dict[str, str] | None = None,
 ) -> str:
     """Render a single video's structured UTF-8 Markdown note."""
     is_tr = bool(ui_language and ui_language.lower().startswith("tr"))
@@ -347,7 +459,14 @@ def render_video_note(
 
     if keywords:
         if vault_preset in {"obsidian", "bilig"}:
-            lines.append(", ".join(f"[[{kw}]]" for kw in keywords))
+            if vault_concepts:
+                resolved_links = [
+                    f"[[{vault_concepts.get(kw.casefold()) or vault_concepts.get(slugify_ascii(kw)) or kw}]]"
+                    for kw in keywords
+                ]
+                lines.append(", ".join(resolved_links))
+            else:
+                lines.append(", ".join(f"[[{kw}]]" for kw in keywords))
         else:
             lines.append(", ".join(f"`{kw}`" for kw in keywords))
     else:
@@ -359,6 +478,12 @@ def render_video_note(
             ch_link = timestamp_link(video.video_id, ch.start_seconds)
             lines.append(f"- {ch_link} {ch.title}")
 
+    cleaned_analysis_body = ""
+    if analysis is not None and analysis.markdown_body:
+        cleaned_analysis_body = deduplicate_inline_frame_embeds(analysis.markdown_body)
+        if is_tr:
+            cleaned_analysis_body = clean_turkish_prose(cleaned_analysis_body)
+
     if mode == "transcript":
         lines.extend(["", "## Zaman Damgalı Transkript" if is_tr else "## Timestamped Transcript", ""])
         if video.segments:
@@ -367,8 +492,8 @@ def render_video_note(
                 lines.append(f"- {link} {seg.text}")
         else:
             lines.append("_Transkript segmenti yok._" if is_tr else "_No transcript segments available._")
-    elif analysis is not None and analysis.markdown_body:
-        lines.extend(["", heading_analysis, "", analysis.markdown_body])
+    elif cleaned_analysis_body:
+        lines.extend(["", heading_analysis, "", cleaned_analysis_body])
     else:
         lines.extend(["", "## Bilgi Bölümleri" if is_tr else "## Knowledge Sections", ""])
         sections = _extract_knowledge_sections(video)
@@ -386,7 +511,7 @@ def render_video_note(
     remaining_frames = [
         f
         for f in (frames or [])
-        if not (analysis and f.relative_path in analysis.markdown_body)
+        if not (cleaned_analysis_body and f.relative_path in cleaned_analysis_body)
     ]
     if remaining_frames:
         lines.extend(["", heading_frames, ""])
