@@ -139,14 +139,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--synth-model",
-        default=DEFAULT_SYNTH_MODEL,
-        help=f"OpenCode NVIDIA model for full-timeline synthesis (default: {DEFAULT_SYNTH_MODEL}).",
+        default=None,
+        help=f"OpenCode NVIDIA model for full-timeline synthesis (default: {DEFAULT_SYNTH_MODEL}; uses --vlm-model when --fast is set).",
+    )
+    parser.add_argument(
+        "--fast",
+        action="store_true",
+        help="Faster cold multimodal profile: cap auto frames at 6 and synthesize with --vlm-model unless overridden.",
     )
     parser.add_argument(
         "--max-frames",
         type=int,
         default=None,
-        help="Maximum PNG keyframes extracted per video (default: auto up to 16 for chaptered videos, else 10).",
+        help="Maximum PNG keyframes extracted per video (default: auto up to 16 for chaptered videos, 6 with --fast, else 10).",
     )
     parser.add_argument(
         "--workers",
@@ -343,7 +348,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             strategy = "map-reduce"
         print(
-            f"Dry-run summary: provider={args.llm_provider}, workers={max(1, args.workers)}, "
+            f"Dry-run summary: provider={args.llm_provider}, fast={args.fast}, workers={max(1, args.workers)}, "
             f"skip_sponsors={args.skip_sponsors}, archive_skipped={dry_archive_skipped}, "
             f"strategy={strategy}"
         )
@@ -387,6 +392,9 @@ def main(argv: list[str] | None = None) -> int:
         (args.extract_frames or args.mode == "visual-code")
         and not args.no_frames
         and args.fixture_dir is None
+    )
+    effective_synth_model = args.synth_model or (
+        args.vlm_model if args.fast else DEFAULT_SYNTH_MODEL
     )
 
     vault_index_path = args.vault_index
@@ -479,7 +487,7 @@ def main(argv: list[str] | None = None) -> int:
         effective_max_frames = (
             args.max_frames
             if args.max_frames is not None
-            else (min(max(len(video.chapters), 10), 16) if video.chapters else 10)
+            else (6 if args.fast else (min(max(len(video.chapters), 10), 16) if video.chapters else 10))
         )
 
         analysis: AnalysisResult | None = None
@@ -520,7 +528,7 @@ def main(argv: list[str] | None = None) -> int:
                     out_dir=args.out_dir,
                     mode=args.mode,
                     vlm_model=args.vlm_model,
-                    synth_model=args.synth_model,
+                    synth_model=effective_synth_model,
                     cache=cache,
                     output_language=effective_lang,
                     vlm_workers=max(1, args.vlm_workers),
@@ -637,7 +645,7 @@ def main(argv: list[str] | None = None) -> int:
                 videos,
                 analyses,
                 out_dir=args.out_dir,
-                synth_model=args.synth_model,
+                synth_model=effective_synth_model,
                 output_language=last_lang,
                 cache=cache,
             )

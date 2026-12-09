@@ -762,6 +762,156 @@ class TestSlice5CliFlags(unittest.TestCase):
             # Input order preserved in cross-video synthesis regardless of worker completion order
             self.assertLess(cross.index("autoCh13001"), cross.index("autoCh20001"))
 
+    def test_fast_profile_defaults_and_explicit_overrides(self) -> None:
+        from youtube_to_md.metadata import VideoMetadata
+
+        video_meta = VideoMetadata(
+            video_id="fastProf001",
+            title="Fast Profile",
+            channel="Ch",
+            duration_seconds=300.0,
+            chapters=[ChapterInfo(f"C{i}", float(i * 20), float((i + 1) * 20)) for i in range(12)],
+        )
+        video_data = VideoData(
+            video_id="fastProf001",
+            canonical_url="https://www.youtube.com/watch?v=fastProf001",
+            title="Fast Profile",
+            channel="Ch",
+            duration_seconds=300.0,
+            segments=[TranscriptSegment(0.0, 5.0, "Hello world")],
+            chapters=video_meta.chapters,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            seen_max: list[int] = []
+            seen_synth: list[str] = []
+
+            def _fake_extract(video, out_dir, hints=None, max_frames=10, **kwargs):
+                seen_max.append(max_frames)
+                return []
+
+            def _fake_analyze(video, frames, out_dir, synth_model="", **kwargs):
+                seen_synth.append(synth_model)
+                return AnalysisResult(markdown_body="### 1. Özet\n\nTamam.", model_used=synth_model)
+
+            with (
+                patch("youtube_to_md.cli.fetch_video_metadata", return_value=video_meta),
+                patch("youtube_to_md.cli.fetch_transcript_with_fallback", return_value=video_data),
+                patch("youtube_to_md.cli.extract_video_frames", side_effect=_fake_extract),
+                patch("youtube_to_md.cli.analyze_video_with_opencode", side_effect=_fake_analyze),
+                patch("youtube_to_md.cli.is_opencode_available", return_value=True),
+            ):
+                rc1 = main(
+                    [
+                        "fastProf001",
+                        "--mode",
+                        "visual-code",
+                        "--fast",
+                        "--no-cache",
+                        "--out-dir",
+                        str(out_dir),
+                    ]
+                )
+                rc2 = main(
+                    [
+                        "fastProf001",
+                        "--mode",
+                        "visual-code",
+                        "--fast",
+                        "--max-frames",
+                        "12",
+                        "--synth-model",
+                        DEFAULT_SYNTH_MODEL,
+                        "--no-cache",
+                        "--out-dir",
+                        str(out_dir),
+                    ]
+                )
+
+            self.assertEqual(rc1, 0)
+            self.assertEqual(rc2, 0)
+            self.assertEqual(seen_max, [6, 12])
+            self.assertEqual(seen_synth, [DEFAULT_VLM_MODEL, DEFAULT_SYNTH_MODEL])
+
+
+class TestSlice5PolishQuality(unittest.TestCase):
+    def test_single_line_transcript_bullets_and_english_filler_stopwords(self) -> None:
+        from youtube_to_md.formatter import extract_keywords
+
+        video = VideoData(
+            video_id="txLine00001",
+            canonical_url="https://www.youtube.com/watch?v=txLine00001",
+            title="MiniMax Test",
+            channel="Avenox",
+            duration_seconds=60.0,
+            segments=[
+                TranscriptSegment(0.0, 4.0, "I say really like gave\nminimax claude minimax"),
+                TranscriptSegment(4.0, 4.0, "really say like\nkubernetes kubernetes"),
+            ],
+        )
+        kw = extract_keywords([video], top_n=4)
+        self.assertIn("minimax", kw)
+        self.assertIn("kubernetes", kw)
+        for filler in ("say", "really", "like", "gave"):
+            self.assertNotIn(filler, kw)
+
+        md_tx = render_video_note(video, mode="transcript", ui_language="tr")
+        self.assertIn("I say really like gave minimax claude minimax", md_tx)
+        self.assertNotIn("gave\nminimax", md_tx)
+
+        md_full = render_video_note(
+            video,
+            mode="visual-code",
+            analysis=AnalysisResult(markdown_body="### 1. Giriş\n\nÖzet."),
+            ui_language="tr",
+            include_full_transcript=True,
+        )
+        self.assertIn("really say like kubernetes kubernetes", md_full)
+        self.assertNotIn("like\nkubernetes", md_full)
+
+    def test_opencode_prompts_include_strict_mermaid_and_unit_consistency_rules(self) -> None:
+        video = VideoData(
+            video_id="promptPol01",
+            canonical_url="https://www.youtube.com/watch?v=promptPol01",
+            title="Model Özeti",
+            channel="Avenox",
+            duration_seconds=90.0,
+            segments=[TranscriptSegment(0.0, 5.0, "Model 428B parametre.")],
+        )
+        captured: list[str] = []
+
+        def _fake_prompt(prompt: str, model: str, cwd: Path, files=None, timeout=300, **kwargs):
+            captured.append(prompt)
+            return "### 1. Giriş\n\nMetin."
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            frame_file = out_dir / "assets" / "promptPol01" / "00_04.png"
+            frame_file.parent.mkdir(parents=True, exist_ok=True)
+            frame_file.write_bytes(b"png")
+            frames = [ExtractedFrame(4.0, "Kart", "assets/promptPol01/00_04.png")]
+
+            with (
+                patch("youtube_to_md.analyzer.is_opencode_available", return_value=True),
+                patch("youtube_to_md.analyzer.run_opencode_prompt", side_effect=_fake_prompt),
+            ):
+                analyze_video_with_opencode(
+                    video,
+                    frames,
+                    out_dir,
+                    mode="visual-code",
+                    output_language="tr",
+                    progress=False,
+                )
+
+        self.assertEqual(len(captured), 2)
+        vlm_p, synth_p = captured
+        self.assertIn("B/M/K", vlm_p)
+        self.assertIn("ONLY when the video genuinely presents a multi-step architecture", synth_p)
+        self.assertIn("428B", synth_p)
+        self.assertIn("Evrİm", synth_p)
+
 
 if __name__ == "__main__":
     unittest.main()

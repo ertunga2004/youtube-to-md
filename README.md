@@ -34,6 +34,9 @@ yt2md "https://www.youtube.com/watch?v=aircAruvnKk" --mode knowledge
 # Görsel, kod ve ekran görüntülerini (.png) çıkararak teknik not üretme (SponsorBlock atlama + paralel kare/VLM)
 yt2md "https://www.youtube.com/watch?v=aircAruvnKk" --mode visual-code --extract-frames --skip-sponsors
 
+# Hızlı soğuk multimodal profil (--fast: 6 kare + VLM modeliyle hızlı sentez)
+yt2md "https://www.youtube.com/watch?v=aircAruvnKk" --mode visual-code --extract-frames --fast --skip-sponsors
+
 # Paralellik, kare sınırı ve dHash tekilleştirme ayarlarıyla özelleştirilmiş koşu
 yt2md "https://www.youtube.com/watch?v=aircAruvnKk" --mode visual-code --max-frames 14 --frame-workers 4 --vlm-workers 3 --no-dedup-frames
 

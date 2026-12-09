@@ -260,7 +260,7 @@ def analyze_video_with_opencode(
                     "For EVERY attached image, output one concise bullet block starting with its exact file path:\n"
                     "- `<relative_path>` ([MM:SS]) | STATUS: INFORMATIVE or SKIP\n"
                     "  - Mark STATUS: SKIP if the frame is a black transition mask, wipe animation, or pure talking-head with no slide/diagram/UI/code.\n"
-                    "  - If INFORMATIVE, transcribe visible slide titles, diagrams/arrows, exact code/CLI commands, UI labels, and metrics.\n\n"
+                    "  - If INFORMATIVE, transcribe visible slide titles, diagrams/arrows, exact code/CLI commands, UI labels, and exact numbers/units/scale suffixes (preserve B/M/K, %, $, ° verbatim).\n\n"
                     f"Video Title: {video.title}\n"
                     f"Attached frames:\n{frame_lines}"
                 )
@@ -346,8 +346,9 @@ def analyze_video_with_opencode(
         "never repeat the same image path in multiple sections, and omit frames marked `STATUS: SKIP`.\n"
         "4. Put real shell/CLI commands or code in ```bash / ```python blocks, and natural-language chat prompts in ```text blocks "
         "(never put conversational sentences inside ```bash).\n"
-        "5. Reconstruct key architectures/workflows into valid ```mermaid blocks (quote labels with parentheses/special chars, e.g. `A[\"Label (Info)\"]`).\n"
-        "6. End with a single JSON code block listing 5–7 domain-specific tags (no filler words like 'yani', 'sekilde', 'bak'):\n"
+        "5. Include a valid ```mermaid block ONLY when the video genuinely presents a multi-step architecture, data/control pipeline, or state workflow (quote labels with parentheses/special chars, e.g. `A[\"Label (Info)\"]`); never draw decorative Mermaid boxes for plain bullet summaries or score lists.\n"
+        "6. Keep every numeric figure, unit, and scale suffix (e.g., `428B` vs `428M`, `23B` vs `23M`, costs, scores, percentages) 100% consistent across prose, tables, and image alt captions (never convert billions/milyar/`B` into `M`), and avoid mixed-case Turkish typos (e.g., write `Evrim`, never `Evrİm`).\n"
+        "7. End with a single JSON code block listing 5–7 domain-specific tags (no filler words like 'yani', 'sekilde', 'bak'):\n"
         '```json\n{"tags": ["concept-1", "concept-2", "concept-3", "concept-4", "concept-5"]}\n```\n\n'
         f"Video Title: {video.title}\n"
         f"Channel: {video.channel}\n"

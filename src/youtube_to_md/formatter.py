@@ -60,6 +60,84 @@ _STOPWORDS = frozenset(
         "them",
         "they",
         "their",
+        "say",
+        "said",
+        "like",
+        "really",
+        "just",
+        "know",
+        "think",
+        "going",
+        "want",
+        "actually",
+        "basically",
+        "pretty",
+        "little",
+        "maybe",
+        "thing",
+        "things",
+        "look",
+        "make",
+        "get",
+        "got",
+        "see",
+        "here",
+        "there",
+        "some",
+        "very",
+        "much",
+        "even",
+        "also",
+        "well",
+        "good",
+        "right",
+        "now",
+        "way",
+        "time",
+        "people",
+        "need",
+        "back",
+        "still",
+        "because",
+        "something",
+        "kind",
+        "sort",
+        "gave",
+        "give",
+        "take",
+        "took",
+        "come",
+        "came",
+        "done",
+        "doing",
+        "been",
+        "being",
+        "would",
+        "could",
+        "should",
+        "these",
+        "those",
+        "while",
+        "after",
+        "before",
+        "through",
+        "under",
+        "over",
+        "between",
+        "again",
+        "every",
+        "many",
+        "most",
+        "other",
+        "such",
+        "only",
+        "same",
+        "yeah",
+        "okay",
+        "guys",
+        "hello",
+        "today",
+        "video",
         "bir",
         "ve",
         "ile",
@@ -489,7 +567,8 @@ def render_video_note(
         if video.segments:
             for seg in video.segments:
                 link = timestamp_link(video.video_id, seg.start_seconds)
-                lines.append(f"- {link} {seg.text}")
+                clean_text = " ".join(seg.text.split())
+                lines.append(f"- {link} {clean_text}")
         else:
             lines.append("_Transkript segmenti yok._" if is_tr else "_No transcript segments available._")
     elif cleaned_analysis_body:
@@ -533,7 +612,8 @@ def render_video_note(
         lines.extend(["", heading_tx, "", "<details>", f"<summary>{summary_label}</summary>", ""])
         for seg in video.segments:
             link = timestamp_link(video.video_id, seg.start_seconds)
-            lines.append(f"- {link} {seg.text}")
+            clean_text = " ".join(seg.text.split())
+            lines.append(f"- {link} {clean_text}")
         lines.extend(["", "</details>"])
 
     lines.append("")
