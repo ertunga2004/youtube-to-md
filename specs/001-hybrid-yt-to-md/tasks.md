@@ -40,6 +40,13 @@
 - [x] **T-403**: Expand Turkish conversational filler `_STOPWORDS` (70 words) in `src/youtube_to_md/formatter.py` and add 8 offline tests in `tests/test_slice6_long_video_offline.py` (`51/51` offline tests passing on 2026-12-09).
 - [x] **T-404**: Live-verify Slice 6 on `avenox-test-pack1` (`kZBPF7s0NSc` `21:03` + `44DlRSgMlsg` + `rPlNCav-MmY` in `433.85s`, `3/3` succeeded) and 37-min stress test `BAn-6Cu-cCM` (`37:41`, 3 chunks in `523.18s`, `1,301` lines, `20` subsections, `16/16` unique PNGs).
 
+## Slice 7: Doctor, Local Media, Timecode Windowing, Focus Lens (`--why`), Scene Detect & Contact Sheets
+- [x] **T-501**: Pin `"av<19"` in `pyproject.toml` (`whisper`, `all`); add `LOCAL_*_EXTENSIONS`, local `VideoTarget`, and `parse_timecode` in `src/youtube_to_md/urls.py`; add `probe_local_media_metadata` in `src/youtube_to_md/metadata.py`.
+- [x] **T-502**: Add `frame_width`, `dedup_window=4`, `detect_scene_timestamps`, windowed `select_target_keyframes`, `local_media_path`/`scene_detect` in `extract_video_frames`, and pure-`ffmpeg` `build_vlm_contact_sheets` in `src/youtube_to_md/frames.py`.
+- [x] **T-503**: Add `filter_segments_by_window`, `parse_sidecar_subtitles`, and `fetch_local_transcript` in `src/youtube_to_md/transcript.py`; add `overlap_seconds` (`15s` chunk overlap), `focus_why` (`--why` + `why_fp` cache keys), and `use_grid` (`--grid` with `finally:` cleanup) in `src/youtube_to_md/analyzer.py`.
+- [x] **T-504**: Add `--doctor` (`run_doctor`), `--from`, `--to`, `--why`, `--frame-width`, `--dedup-window`, `--scene-detect`, and `--grid` in `src/youtube_to_md/cli.py`, update `README.md`, and add 13 offline tests in `tests/test_slice7_offline.py` (`64/64` offline tests passing on 2026-12-09).
+- [x] **T-505**: Live-verify Slice 7 on `P8el5nP-pBA` (`--from 00:30 --to 05:00 --why ... --grid` in `306.48s`, `275` lines, `10/10` unique PNGs, zero grid/prompt leftovers) and synthetic 12s `.mp4`/`.srt` `--scene-detect` E2E (`45.37s`, `59` lines, `2/2` PNGs).
+
 ## Remaining Open Tasks
 - [ ] **T-301**: Run live E2E acceptance for `--expand-playlist` / `--reverse-playlist` and 10+ video Map-Reduce synthesis.
 - [ ] **T-304**: Live-verify `--download-fallback` (unlisted video) and `MarkItDown` fallback paths.

@@ -193,6 +193,219 @@ def fetch_via_markitdown(canonical_url: str) -> list[TranscriptSegment]:
     return segments
 
 
+def filter_segments_by_window(
+    segments: list[TranscriptSegment],
+    start_seconds: float | None = None,
+    end_seconds: float | None = None,
+) -> list[TranscriptSegment]:
+    """Keep segments overlapping [start_seconds, end_seconds] while preserving source timestamps."""
+    if start_seconds is None and end_seconds is None:
+        return list(segments)
+
+    kept: list[TranscriptSegment] = []
+    for seg in segments:
+        seg_start = seg.start_seconds
+        seg_end = seg_start + max(0.0, seg.duration_seconds)
+        if start_seconds is not None:
+            if seg.duration_seconds > 0.0:
+                if seg_end <= start_seconds:
+                    continue
+            elif seg_start < start_seconds:
+                continue
+        if end_seconds is not None and seg_start > end_seconds:
+            continue
+        kept.append(seg)
+    return kept
+
+
+_CUE_TIME_RE = re.compile(
+    r"^\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})[.,](\d{3})\s*-->\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})[.,](\d{3})"
+)
+_SUBTITLE_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _cue_hms_to_seconds(hours: str | None, mins: str, secs: str, millis: str) -> float:
+    h = int(hours) if hours is not None else 0
+    return h * 3600.0 + int(mins) * 60.0 + int(secs) + int(millis) / 1000.0
+
+
+def _parse_subtitle_file(sub_path: Path) -> list[TranscriptSegment]:
+    """Parse an SRT or WebVTT file into TranscriptSegments in pure stdlib."""
+    raw_text = sub_path.read_text(encoding="utf-8", errors="replace").lstrip("\ufeff")
+    lines = raw_text.splitlines()
+    segments: list[TranscriptSegment] = []
+    idx = 0
+    n = len(lines)
+
+    while idx < n:
+        line = lines[idx]
+        m = _CUE_TIME_RE.match(line)
+        if not m:
+            idx += 1
+            continue
+
+        h1, m1, s1, ms1, h2, m2, s2, ms2 = m.groups()
+        start_sec = _cue_hms_to_seconds(h1, m1, s1, ms1)
+        end_sec = _cue_hms_to_seconds(h2, m2, s2, ms2)
+        idx += 1
+
+        text_lines: list[str] = []
+        while idx < n and lines[idx].strip():
+            text_lines.append(lines[idx].strip())
+            idx += 1
+
+        cleaned = _SUBTITLE_TAG_RE.sub("", " ".join(text_lines))
+        cleaned = " ".join(cleaned.split()).strip()
+        if cleaned:
+            segments.append(
+                TranscriptSegment(
+                    start_seconds=round(start_sec, 3),
+                    duration_seconds=round(max(0.0, end_sec - start_sec), 3),
+                    text=cleaned,
+                )
+            )
+    return segments
+
+
+def parse_sidecar_subtitles(media_path: Path) -> list[TranscriptSegment] | None:
+    """Locate and parse sidecar .srt/.vtt subtitles alongside media_path."""
+    parent = media_path.parent
+    if not parent.is_dir():
+        return None
+
+    stem = media_path.stem
+    candidates: list[Path] = []
+    for ext in (".srt", ".vtt"):
+        exact = parent / f"{stem}{ext}"
+        if exact.is_file():
+            candidates.append(exact)
+
+    tagged: list[Path] = []
+    try:
+        for entry in parent.iterdir():
+            if not entry.is_file():
+                continue
+            suf = entry.suffix.lower()
+            if suf not in {".srt", ".vtt"}:
+                continue
+            if entry.stem.startswith(f"{stem}.") and entry not in candidates:
+                tagged.append(entry)
+    except OSError:
+        pass
+
+    tagged.sort(key=lambda p: (0 if ".tr." in p.name.lower() else (1 if ".en." in p.name.lower() else 2), p.name.lower()))
+    candidates.extend(tagged)
+
+    for sub_path in candidates:
+        try:
+            segs = _parse_subtitle_file(sub_path)
+        except OSError:
+            continue
+        if segs:
+            return segs
+    return None
+
+
+def fetch_local_transcript(
+    video_id: str,
+    media_path: Path,
+    metadata: "VideoMetadata",
+    whisper_model: str = "small",
+    language: str | None = None,
+    cache: "LocalCache | None" = None,
+) -> VideoData:
+    """Retrieve transcript for a local media file via sidecar .srt/.vtt, cache, or faster-whisper."""
+    resolved = media_path.resolve()
+    canonical_url = resolved.as_uri()
+    title = metadata.title or resolved.stem
+    channel = metadata.channel or "Local Media"
+    duration = metadata.duration_seconds
+    chapters = list(metadata.chapters)
+
+    sidecar_segs = parse_sidecar_subtitles(resolved)
+    if sidecar_segs:
+        if duration <= 0.0:
+            last = sidecar_segs[-1]
+            duration = last.start_seconds + last.duration_seconds
+        return VideoData(
+            video_id=video_id,
+            canonical_url=canonical_url,
+            title=title,
+            channel=channel,
+            duration_seconds=duration,
+            segments=sidecar_segs,
+            transcript_status="available",
+            source_kind="local_sidecar",
+            chapters=chapters,
+        )
+
+    cache_key = f"local_tx_{whisper_model}_{language or 'auto'}"
+    if cache is not None:
+        cached = cache.get_json(video_id, cache_key)
+        if cached is not None and cached.get("segments"):
+            segs = [
+                TranscriptSegment(
+                    start_seconds=float(s.get("start_seconds", 0.0)),
+                    duration_seconds=float(s.get("duration_seconds", 0.0)),
+                    text=str(s.get("text", "")),
+                )
+                for s in cached["segments"]
+                if str(s.get("text", "")).strip()
+            ]
+            if segs:
+                if duration <= 0.0:
+                    last = segs[-1]
+                    duration = last.start_seconds + last.duration_seconds
+                return VideoData(
+                    video_id=video_id,
+                    canonical_url=canonical_url,
+                    title=title,
+                    channel=channel,
+                    duration_seconds=duration,
+                    segments=segs,
+                    transcript_status="available",
+                    source_kind=str(cached.get("source_kind", "cache")),
+                    chapters=chapters,
+                )
+
+    try:
+        from youtube_to_md.audio_transcribe import transcribe_with_faster_whisper
+
+        segs = transcribe_with_faster_whisper(
+            resolved,
+            model_size=whisper_model,
+            language=language,
+        )
+    except TranscriptFetchError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise TranscriptFetchError(f"Local audio transcription failed for {resolved}: {exc}") from exc
+
+    if duration <= 0.0 and segs:
+        last = segs[-1]
+        duration = last.start_seconds + last.duration_seconds
+
+    source_kind = f"faster-whisper:{whisper_model}"
+    if cache is not None:
+        cache.set_json(
+            video_id,
+            cache_key,
+            {"source_kind": source_kind, "segments": segs},
+        )
+
+    return VideoData(
+        video_id=video_id,
+        canonical_url=canonical_url,
+        title=title,
+        channel=channel,
+        duration_seconds=duration,
+        segments=segs,
+        transcript_status="available",
+        source_kind=source_kind,
+        chapters=chapters,
+    )
+
+
 def filter_sponsor_segments(
     segments: list[TranscriptSegment],
     sponsor_segments: list["SponsorSegment"],

@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any
 
 from youtube_to_md.cache import LocalCache, compute_fingerprint
@@ -317,3 +318,114 @@ def expand_playlist_urls(playlist_url: str) -> list[str]:
     if not urls:
         raise RuntimeError(f"Playlist contained no video entries: {playlist_url}")
     return urls
+
+
+def _find_ffprobe_exe() -> str | None:
+    """Locate ffprobe executable on PATH or beside ffmpeg."""
+    exe = shutil.which("ffprobe")
+    if exe:
+        return exe
+    ffmpeg_exe = shutil.which("ffmpeg")
+    if ffmpeg_exe:
+        sibling = Path(ffmpeg_exe).with_name(
+            "ffprobe.exe" if ffmpeg_exe.lower().endswith(".exe") else "ffprobe"
+        )
+        if sibling.is_file():
+            return str(sibling)
+    return None
+
+
+def probe_local_media_metadata(file_path: Path, video_id: str) -> VideoMetadata:
+    """Probe local audio/video metadata via ffprobe, with safe defaults if unavailable."""
+    default_title = file_path.stem or video_id
+    ffprobe_exe = _find_ffprobe_exe()
+    if ffprobe_exe is None:
+        return VideoMetadata(
+            video_id=video_id,
+            title=default_title,
+            channel="Local Media",
+            duration_seconds=0.0,
+            source_kind="local_fallback",
+        )
+
+    cmd = [
+        ffprobe_exe,
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        str(file_path),
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            raise ValueError("ffprobe returned non-zero or empty output")
+        payload = json.loads(proc.stdout)
+        if not isinstance(payload, dict):
+            raise ValueError("ffprobe output is not a JSON object")
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError, ValueError):
+        return VideoMetadata(
+            video_id=video_id,
+            title=default_title,
+            channel="Local Media",
+            duration_seconds=0.0,
+            source_kind="local_fallback",
+        )
+
+    fmt = payload.get("format") if isinstance(payload.get("format"), dict) else {}
+    raw_tags = fmt.get("tags") if isinstance(fmt.get("tags"), dict) else {}
+    tags_lower = {
+        str(k).strip().lower(): str(v).strip()
+        for k, v in raw_tags.items()
+        if v is not None and str(v).strip()
+    }
+
+    duration = 0.0
+    try:
+        duration = float(fmt.get("duration") or 0.0)
+    except (TypeError, ValueError):
+        duration = 0.0
+    if duration <= 0.0 and isinstance(payload.get("streams"), list):
+        for stream in payload["streams"]:
+            if not isinstance(stream, dict):
+                continue
+            try:
+                s_dur = float(stream.get("duration") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if s_dur > duration:
+                duration = s_dur
+
+    title = tags_lower.get("title") or default_title
+    channel = tags_lower.get("artist") or tags_lower.get("album_artist") or "Local Media"
+
+    chapters: list[ChapterInfo] = []
+    for idx, ch in enumerate(payload.get("chapters") or []):
+        if not isinstance(ch, dict):
+            continue
+        ch_tags = ch.get("tags") if isinstance(ch.get("tags"), dict) else {}
+        ch_title = str(ch_tags.get("title") or ch.get("title") or "").strip() or f"Chapter {idx + 1}"
+        try:
+            start_s = float(ch.get("start_time") or 0.0)
+            end_s = float(ch.get("end_time") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        chapters.append(ChapterInfo(title=ch_title, start_seconds=start_s, end_seconds=end_s))
+
+    return VideoMetadata(
+        video_id=video_id,
+        title=title,
+        channel=channel,
+        duration_seconds=max(0.0, duration),
+        chapters=chapters,
+        source_kind="local_ffprobe",
+    )

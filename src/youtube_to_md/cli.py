@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
+import shutil
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -23,6 +25,7 @@ from youtube_to_md.analyzer import (
 from youtube_to_md.opencode_runner import (
     DEFAULT_SYNTH_MODEL,
     DEFAULT_VLM_MODEL,
+    find_opencode_executable,
     is_opencode_available,
 )
 from youtube_to_md.cache import LocalCache, append_archive_id, load_archive_ids
@@ -35,19 +38,28 @@ from youtube_to_md.formatter import (
     write_note_atomic,
 )
 from youtube_to_md.frames import ExtractedFrame, extract_video_frames
-from youtube_to_md.metadata import expand_playlist_urls, fetch_video_metadata
+from youtube_to_md.metadata import (
+    _find_yt_dlp_cmd,
+    expand_playlist_urls,
+    fetch_video_metadata,
+    probe_local_media_metadata,
+)
 from youtube_to_md.transcript import (
     TranscriptFetchError,
     VideoData,
     fetch_from_fixture,
+    fetch_local_transcript,
     fetch_transcript_with_fallback,
+    filter_segments_by_window,
     filter_sponsor_segments,
 )
 from youtube_to_md.urls import (
+    LOCAL_AUDIO_EXTENSIONS,
     VideoTarget,
     extract_playlist_url,
     is_playlist_url,
     load_urls_from_file,
+    parse_timecode,
     parse_video_target,
 )
 
@@ -73,6 +85,62 @@ def _load_dotenv_if_present() -> None:
                     os.environ.setdefault(key, val)
         except OSError:
             continue
+
+
+def run_doctor(cache_dir: Path = Path(".yt2md_cache")) -> int:
+    """Verify local runtime tools, optional keys, and cache writability without network calls."""
+    required_ok = True
+
+    print(f"[OK] python: {sys.version.split()[0]} ({sys.executable})")
+
+    ffmpeg_exe = shutil.which("ffmpeg")
+    if ffmpeg_exe:
+        print(f"[OK] ffmpeg: {ffmpeg_exe}")
+    else:
+        print("[MISSING] ffmpeg: required for frame extraction and local audio decoding")
+        required_ok = False
+
+    ffprobe_exe = shutil.which("ffprobe")
+    if ffprobe_exe:
+        print(f"[OK] ffprobe: {ffprobe_exe}")
+    else:
+        print("[WARN] ffprobe: not found (local media metadata falls back to defaults)")
+
+    yt_dlp_cmd = _find_yt_dlp_cmd()
+    if yt_dlp_cmd:
+        print(f"[OK] yt-dlp: {' '.join(yt_dlp_cmd)}")
+    else:
+        print("[WARN] yt-dlp: not found (YouTube metadata/stream-seek unavailable)")
+
+    opencode_exe = find_opencode_executable()
+    if opencode_exe:
+        print(f"[OK] opencode: {opencode_exe}")
+    else:
+        print("[WARN] opencode: not found (default NVIDIA NIM backend unavailable)")
+
+    has_gemini = bool(os.environ.get("GEMINI_API_KEY"))
+    print(f"[{'OK' if has_gemini else 'INFO'}] GEMINI_API_KEY: {'set' if has_gemini else 'not set'}")
+
+    has_nvidia = bool(os.environ.get("NVIDIA_API_KEY"))
+    print(f"[{'OK' if has_nvidia else 'INFO'}] NVIDIA_API_KEY: {'set' if has_nvidia else 'not set'}")
+
+    has_whisper = importlib.util.find_spec("faster_whisper") is not None
+    print(
+        f"[{'OK' if has_whisper else 'INFO'}] faster_whisper: "
+        f"{'installed' if has_whisper else 'not installed'}"
+    )
+
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        probe = cache_dir / f".doctor_probe_{os.getpid()}.tmp"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        print(f"[OK] cache_dir writable: {cache_dir.resolve()}")
+    except OSError as exc:
+        print(f"[FAIL] cache_dir not writable ({cache_dir}): {exc}")
+        required_ok = False
+
+    return 0 if required_ok else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -260,6 +328,51 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Prompt interactively for a single YouTube URL or video ID on stdin.",
     )
+    parser.add_argument(
+        "--doctor",
+        action="store_true",
+        help="Run local dependency, environment, and cache-dir pre-flight checks and exit.",
+    )
+    parser.add_argument(
+        "--from",
+        dest="start_time",
+        default=None,
+        help="Optional start timecode (e.g. 90, 01:30, 01:02:03) for windowing transcript and frames.",
+    )
+    parser.add_argument(
+        "--to",
+        dest="end_time",
+        default=None,
+        help="Optional end timecode (e.g. 300, 05:00) for windowing transcript and frames.",
+    )
+    parser.add_argument(
+        "--why",
+        dest="focus_why",
+        default=None,
+        help="High-priority focus goal/question injected into VLM and synthesis prompts.",
+    )
+    parser.add_argument(
+        "--frame-width",
+        type=int,
+        default=1280,
+        help="Maximum width in pixels for extracted PNG keyframes (default: 1280).",
+    )
+    parser.add_argument(
+        "--dedup-window",
+        type=int,
+        default=4,
+        help="Sliding window size for dHash frame deduplication (default: 4).",
+    )
+    parser.add_argument(
+        "--scene-detect",
+        action="store_true",
+        help="Use ffmpeg scene-change detection for keyframe timestamp selection.",
+    )
+    parser.add_argument(
+        "--grid",
+        action="store_true",
+        help="Combine keyframes into 2x2 VLM contact sheets during OpenCode analysis.",
+    )
     return parser
 
 
@@ -268,6 +381,19 @@ def main(argv: list[str] | None = None) -> int:
     _load_dotenv_if_present()
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.doctor:
+        return run_doctor(args.cache_dir)
+
+    try:
+        start_seconds = parse_timecode(args.start_time) if args.start_time is not None else None
+        end_seconds = parse_timecode(args.end_time) if args.end_time is not None else None
+    except ValueError as exc:
+        print(f"Error: Invalid timecode: {exc}", file=sys.stderr)
+        return 1
+    if start_seconds is not None and end_seconds is not None and end_seconds <= start_seconds:
+        print("Error: --to must be greater than --from.", file=sys.stderr)
+        return 1
 
     raw_inputs: list[str] = list(args.urls)
     if args.url_file is not None:
@@ -462,6 +588,16 @@ def main(argv: list[str] | None = None) -> int:
         try:
             if args.fixture_dir is not None:
                 video = fetch_from_fixture(target.video_id, target.canonical_url, args.fixture_dir)
+            elif target.is_local and target.local_path is not None:
+                meta = probe_local_media_metadata(target.local_path, target.video_id)
+                video = fetch_local_transcript(
+                    target.video_id,
+                    target.local_path,
+                    metadata=meta,
+                    whisper_model=args.whisper_model,
+                    language=args.language,
+                    cache=cache,
+                )
             else:
                 sb_cats = ("sponsor", "selfpromo", "interaction") if args.skip_sponsors else ()
                 meta = fetch_video_metadata(
@@ -497,6 +633,27 @@ def main(argv: list[str] | None = None) -> int:
                 index=idx,
                 failure=FailedVideo(raw_input=raw, video_id=target.video_id, error=str(exc)),
             )
+
+        if start_seconds is not None or end_seconds is not None:
+            windowed_segs = filter_segments_by_window(
+                video.segments,
+                start_seconds=start_seconds,
+                end_seconds=end_seconds,
+            )
+            windowed_chapters = []
+            for ch in video.chapters:
+                ch_end = ch.end_seconds if ch.end_seconds > ch.start_seconds else ch.start_seconds
+                if start_seconds is not None:
+                    if ch.end_seconds > ch.start_seconds:
+                        if ch_end <= start_seconds:
+                            continue
+                    elif ch.start_seconds < start_seconds:
+                        continue
+                if end_seconds is not None and ch.start_seconds > end_seconds:
+                    continue
+                windowed_chapters.append(ch)
+            video = replace(video, segments=windowed_segs, chapters=windowed_chapters)
+
         tx_elapsed = time.monotonic() - t_tx0
 
         effective_lang: str | None = (
@@ -521,7 +678,15 @@ def main(argv: list[str] | None = None) -> int:
         frames_elapsed = 0.0
         llm_elapsed = 0.0
 
+        is_local_audio = (
+            target.is_local
+            and target.local_path is not None
+            and target.local_path.suffix.lower() in LOCAL_AUDIO_EXTENSIONS
+        )
+
         def _safe_extract(hints: Any = None) -> list[ExtractedFrame]:
+            if is_local_audio:
+                return []
             try:
                 return extract_video_frames(
                     video,
@@ -533,6 +698,12 @@ def main(argv: list[str] | None = None) -> int:
                     stream_url=video_stream_url or None,
                     sponsor_segments=video.sponsor_segments or None,
                     dedup=not args.no_dedup_frames,
+                    frame_width=max(320, args.frame_width),
+                    dedup_window=args.dedup_window,
+                    local_media_path=target.local_path if target.is_local else None,
+                    scene_detect=args.scene_detect,
+                    start_seconds=start_seconds,
+                    end_seconds=end_seconds,
                 )
             except Exception as exc:  # noqa: BLE001
                 print(
@@ -542,7 +713,7 @@ def main(argv: list[str] | None = None) -> int:
                 return []
 
         if effective_provider == "opencode":
-            if should_extract_frames:
+            if should_extract_frames and not is_local_audio:
                 t_f0 = time.monotonic()
                 frames = _safe_extract()
                 frames_elapsed = time.monotonic() - t_f0
@@ -558,6 +729,8 @@ def main(argv: list[str] | None = None) -> int:
                     cache=cache,
                     output_language=effective_lang,
                     vlm_workers=max(1, args.vlm_workers),
+                    focus_why=args.focus_why,
+                    use_grid=args.grid,
                 )
             except Exception as exc:  # noqa: BLE001
                 print(
@@ -575,6 +748,7 @@ def main(argv: list[str] | None = None) -> int:
                     cache=cache,
                     download_fallback=args.download_fallback,
                     output_language=effective_lang,
+                    focus_why=args.focus_why,
                 )
             except Exception as exc:  # noqa: BLE001
                 print(
@@ -582,12 +756,12 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                 )
             llm_elapsed = time.monotonic() - t_l0
-            if should_extract_frames:
+            if should_extract_frames and not is_local_audio:
                 t_f0 = time.monotonic()
                 hints = analysis.keyframes if analysis else None
                 frames = _safe_extract(hints=hints)
                 frames_elapsed = time.monotonic() - t_f0
-        elif should_extract_frames:
+        elif should_extract_frames and not is_local_audio:
             t_f0 = time.monotonic()
             frames = _safe_extract()
             frames_elapsed = time.monotonic() - t_f0

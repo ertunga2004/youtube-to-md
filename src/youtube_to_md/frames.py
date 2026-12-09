@@ -1,7 +1,8 @@
-"""Video frame extraction, SponsorBlock avoidance, and dHash deduplication."""
+"""Video frame extraction, scene detection, contact sheets, SponsorBlock avoidance, and dHash deduplication."""
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import tempfile
@@ -12,6 +13,8 @@ from pathlib import Path
 from youtube_to_md.analyzer import KeyframeHint
 from youtube_to_md.metadata import SponsorSegment, _find_yt_dlp_cmd
 from youtube_to_md.transcript import VideoData
+
+_PTS_TIME_RE = re.compile(r"pts_time:(\d+(?:\.\d+)?)")
 
 
 @dataclass(frozen=True)
@@ -30,6 +33,15 @@ def _frame_filename(seconds: float) -> str:
     if hours > 0:
         return f"{hours:02d}_{minutes:02d}_{secs:02d}.png"
     return f"{minutes:02d}_{secs:02d}.png"
+
+
+def _format_ts_label(seconds: float) -> str:
+    total = max(0, int(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
 
 
 def compute_frame_dhash(image_path: Path, ffmpeg_exe: str) -> int | None:
@@ -78,6 +90,7 @@ def deduplicate_frames(
     out_dir: Path,
     ffmpeg_exe: str | None = None,
     threshold: int = 6,
+    dedup_window: int = 4,
 ) -> list[ExtractedFrame]:
     """Drop subsequent near-duplicate frames whose dHash Hamming distance <= threshold."""
     if len(frames) <= 1:
@@ -98,11 +111,84 @@ def deduplicate_frames(
         if frame_hash is None:
             kept.append(frame)
             continue
-        if any(hamming_distance(frame_hash, prev_hash) <= threshold for prev_hash in kept_hashes):
+        window_hashes = kept_hashes[-dedup_window:] if dedup_window > 0 else kept_hashes
+        if any(hamming_distance(frame_hash, prev_hash) <= threshold for prev_hash in window_hashes):
             continue
         kept.append(frame)
         kept_hashes.append(frame_hash)
     return kept
+
+
+def detect_scene_timestamps(
+    input_source: str,
+    ffmpeg_exe: str,
+    threshold: float = 0.30,
+    max_frames: int = 16,
+    start_seconds: float | None = None,
+    end_seconds: float | None = None,
+    timeout_seconds: int = 120,
+) -> list[float]:
+    """Detect visual scene-change timestamps via ffmpeg select+showinfo filter."""
+    cmd = [ffmpeg_exe]
+    offset = 0.0
+    if start_seconds is not None and start_seconds > 0.0:
+        offset = float(start_seconds)
+        cmd.extend(["-ss", f"{offset:.2f}"])
+    cmd.extend(["-i", input_source])
+    if end_seconds is not None and end_seconds > 0.0:
+        if offset > 0.0:
+            dur = max(0.1, float(end_seconds) - offset)
+            cmd.extend(["-t", f"{dur:.2f}"])
+        else:
+            cmd.extend(["-to", f"{float(end_seconds):.2f}"])
+    cmd.extend(
+        [
+            "-vf",
+            f"select='gt(scene,{threshold})',showinfo",
+            "-vsync",
+            "vfr",
+            "-f",
+            "null",
+            "-",
+        ]
+    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=timeout_seconds,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+
+    if proc.returncode != 0 and not proc.stderr:
+        return []
+
+    timestamps: list[float] = []
+    for raw_match in _PTS_TIME_RE.findall(proc.stderr or ""):
+        try:
+            ts = round(offset + float(raw_match), 1)
+        except ValueError:
+            continue
+        if start_seconds is not None and ts < start_seconds:
+            continue
+        if end_seconds is not None and ts > end_seconds:
+            continue
+        if not timestamps or abs(ts - timestamps[-1]) >= 1.5:
+            timestamps.append(ts)
+
+    if len(timestamps) > max_frames > 0:
+        indices = sorted(
+            {
+                round(i * (len(timestamps) - 1) / max(1, max_frames - 1))
+                for i in range(max_frames)
+            }
+        )
+        timestamps = [timestamps[idx] for idx in indices]
+    return timestamps
 
 
 def _adjust_timestamp_for_sponsors(
@@ -137,29 +223,55 @@ def select_target_keyframes(
     hints: list[KeyframeHint] | None = None,
     max_frames: int = 10,
     sponsor_segments: list[SponsorSegment] | None = None,
+    start_seconds: float | None = None,
+    end_seconds: float | None = None,
 ) -> list[KeyframeHint]:
-    """Choose up to max_frames settled timestamps across the video, avoiding SponsorBlock spans."""
+    """Choose up to max_frames settled timestamps across the video/window, avoiding SponsorBlock spans."""
     sponsors = list(sponsor_segments or [])
     duration = video.duration_seconds
     if duration <= 0.0 and video.segments:
         last = video.segments[-1]
         duration = last.start_seconds + last.duration_seconds
 
+    has_window = start_seconds is not None or end_seconds is not None
+    win_start = max(0.0, float(start_seconds)) if start_seconds is not None else 0.0
+    win_end = float(end_seconds) if end_seconds is not None else (duration if duration > 0.0 else None)
+
     if hints:
+        filtered_hints = hints
+        if has_window:
+            filtered_hints = [
+                h
+                for h in hints
+                if h.timestamp_seconds >= win_start
+                and (win_end is None or h.timestamp_seconds <= win_end)
+            ]
         if not sponsors:
-            return hints[:max_frames]
+            return filtered_hints[:max_frames]
         adjusted_hints: list[KeyframeHint] = []
-        for hint in hints:
+        for hint in filtered_hints:
             adj = _adjust_timestamp_for_sponsors(hint.timestamp_seconds, sponsors, duration)
-            if adj is not None:
+            if adj is not None and (win_end is None or adj <= win_end):
                 adjusted_hints.append(KeyframeHint(timestamp_seconds=adj, caption=hint.caption))
             if len(adjusted_hints) >= max_frames:
                 break
         return adjusted_hints
 
     if video.chapters:
-        chapters = video.chapters
-        if len(chapters) > max_frames:
+        chapters = list(video.chapters)
+        if has_window:
+            windowed_chapters = []
+            for ch in chapters:
+                ch_end = (
+                    ch.end_seconds
+                    if ch.end_seconds > ch.start_seconds
+                    else (win_end if win_end is not None else ch.start_seconds + 10.0)
+                )
+                if ch_end > win_start and (win_end is None or ch.start_seconds <= win_end):
+                    windowed_chapters.append(ch)
+            chapters = windowed_chapters
+
+        if len(chapters) > max_frames > 0:
             indices = sorted(
                 {
                     round(i * (len(chapters) - 1) / max(1, max_frames - 1))
@@ -168,7 +280,7 @@ def select_target_keyframes(
             )
             selected = [chapters[idx] for idx in indices]
         else:
-            selected = list(chapters)
+            selected = chapters
 
         keyframes: list[KeyframeHint] = []
         for ch in selected:
@@ -180,31 +292,54 @@ def select_target_keyframes(
                     settled = min(settled, duration - 1.0)
                 else:
                     settled = ch.start_seconds
+
+            if has_window:
+                settled = max(win_start, settled)
+                if win_end is not None and settled > win_end:
+                    settled = max(win_start, win_end - 0.5)
+
             settled = round(max(0.0, settled), 1)
+            eff_end = win_end if win_end is not None else (duration if duration > 0.0 else 0.0)
             adj = _adjust_timestamp_for_sponsors(
                 settled,
                 sponsors,
-                duration,
+                eff_end,
                 chapter_end=ch.end_seconds if ch.end_seconds > ch.start_seconds else None,
             )
-            if adj is not None:
+            if adj is not None and (not has_window or (adj >= win_start and (win_end is None or adj <= win_end))):
                 keyframes.append(KeyframeHint(timestamp_seconds=adj, caption=ch.title))
-        return keyframes
+        if keyframes or not has_window:
+            return keyframes
+
+    if has_window and win_end is not None and win_end > win_start:
+        count = min(max_frames, 8)
+        span = win_end - win_start
+        step = span / (count + 1)
+        win_result: list[KeyframeHint] = []
+        for i in range(count):
+            ts = round(win_start + step * (i + 1), 1)
+            adj = _adjust_timestamp_for_sponsors(ts, sponsors, win_end)
+            if adj is not None and adj <= win_end:
+                win_result.append(KeyframeHint(timestamp_seconds=adj, caption=f"Key moment {i + 1}"))
+        return win_result
 
     if duration <= 0.0:
-        adj0 = _adjust_timestamp_for_sponsors(0.0, sponsors, duration)
+        adj0 = _adjust_timestamp_for_sponsors(win_start, sponsors, duration)
         return (
             [KeyframeHint(timestamp_seconds=adj0, caption="Opening frame")]
             if adj0 is not None
             else []
         )
 
+    eff_start = win_start if has_window else 0.0
+    eff_end = win_end if (has_window and win_end is not None and win_end > eff_start) else duration
+    span = max(0.0, eff_end - eff_start)
     count = min(max_frames, 8)
-    step = duration / (count + 1)
+    step = span / (count + 1)
     result: list[KeyframeHint] = []
     for i in range(count):
-        ts = round(step * (i + 1), 1)
-        adj = _adjust_timestamp_for_sponsors(ts, sponsors, duration)
+        ts = round(eff_start + step * (i + 1), 1)
+        adj = _adjust_timestamp_for_sponsors(ts, sponsors, eff_end)
         if adj is not None:
             result.append(KeyframeHint(timestamp_seconds=adj, caption=f"Key moment {i + 1}"))
     return result
@@ -218,10 +353,12 @@ def _extract_single_frame(
     video_id: str,
     timeout_seconds: int = 60,
     retries: int = 1,
+    frame_width: int = 1280,
 ) -> ExtractedFrame | None:
     """Extract a single PNG frame via ffmpeg -ss with bounded per-frame retry."""
     fname = _frame_filename(hint.timestamp_seconds)
     dest = assets_dir / fname
+    clamped_width = max(320, int(frame_width))
     ff_cmd = [
         ffmpeg_exe,
         "-y",
@@ -232,7 +369,7 @@ def _extract_single_frame(
         "-frames:v",
         "1",
         "-vf",
-        "scale='min(1280,iw)':-2",
+        f"scale='min({clamped_width},iw)':-2",
         "-compression_level",
         "6",
         str(dest),
@@ -269,6 +406,7 @@ def _extract_from_input(
     timeout_seconds: int = 60,
     max_workers: int = 4,
     retries: int = 1,
+    frame_width: int = 1280,
 ) -> list[ExtractedFrame]:
     """Run parallel ffmpeg -ss extraction for target timestamps against a file or stream URL."""
     if not targets:
@@ -286,6 +424,7 @@ def _extract_from_input(
                 video_id,
                 timeout_seconds,
                 retries,
+                frame_width,
             )
             for hint in targets
         ]
@@ -341,6 +480,110 @@ def _order_frames_by_targets(
     return ordered
 
 
+def build_vlm_contact_sheets(
+    frames: list[ExtractedFrame],
+    out_dir: Path,
+    ffmpeg_exe: str | None = None,
+    cols: int = 2,
+    rows: int = 2,
+    tile_width: int = 640,
+) -> list[tuple[Path, list[ExtractedFrame]]]:
+    """Combine extracted PNG frames into compact cols x rows contact sheets using pure ffmpeg."""
+    if not frames:
+        return []
+
+    exe = ffmpeg_exe or shutil.which("ffmpeg")
+    if not exe:
+        return []
+
+    cols_n = max(1, int(cols))
+    rows_n = max(1, int(rows))
+    per_sheet = cols_n * rows_n
+    tile_w = max(160, int(tile_width))
+    tile_h = max(90, int(round(tile_w * 9 / 16)))
+    if tile_h % 2 == 1:
+        tile_h += 1
+
+    parts = Path(frames[0].relative_path).parts
+    video_id = parts[1] if len(parts) >= 2 else "video"
+    sheets_dir = out_dir / "assets" / video_id
+    sheets_dir.mkdir(parents=True, exist_ok=True)
+
+    sheets: list[tuple[Path, list[ExtractedFrame]]] = []
+    for sheet_idx, start_idx in enumerate(range(0, len(frames), per_sheet), start=1):
+        chunk = [f for f in frames[start_idx : start_idx + per_sheet] if (out_dir / f.relative_path).is_file()]
+        if not chunk:
+            continue
+        sheet_path = sheets_dir / f".yt2md_grid_{sheet_idx}.png"
+
+        cmd: list[str] = [exe, "-y", "-v", "error"]
+        filter_parts: list[str] = []
+        for idx, frame in enumerate(chunk):
+            cmd.extend(["-i", str((out_dir / frame.relative_path).resolve())])
+            filter_parts.append(
+                f"[{idx}:v]scale={tile_w}:{tile_h}:force_original_aspect_ratio=decrease,"
+                f"pad={tile_w}:{tile_h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1[t{idx}]"
+            )
+        for blank_idx in range(len(chunk), per_sheet):
+            filter_parts.append(f"color=c=black:s={tile_w}x{tile_h}:d=1[t{blank_idx}]")
+
+        row_labels: list[str] = []
+        for r in range(rows_n):
+            row_inputs = "".join(f"[t{r * cols_n + c}]" for c in range(cols_n))
+            if cols_n == 1:
+                row_labels.append(f"[t{r * cols_n}]")
+            else:
+                lbl = f"[r{r}]"
+                filter_parts.append(f"{row_inputs}hstack=inputs={cols_n}{lbl}")
+                row_labels.append(lbl)
+
+        if rows_n == 1:
+            out_label = row_labels[0]
+        else:
+            out_label = "[grid]"
+            filter_parts.append(f"{''.join(row_labels)}vstack=inputs={rows_n}{out_label}")
+
+        cmd.extend(
+            [
+                "-filter_complex",
+                ";".join(filter_parts),
+                "-map",
+                out_label,
+                "-frames:v",
+                "1",
+                str(sheet_path),
+            ]
+        )
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                timeout=60,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if proc.returncode == 0 and sheet_path.is_file() and sheet_path.stat().st_size > 0:
+            sheets.append((sheet_path, list(chunk)))
+
+    return sheets
+
+
+def _scene_targets_from_timestamps(
+    timestamps: list[float],
+    sponsors: list[SponsorSegment],
+    duration: float,
+) -> list[KeyframeHint]:
+    targets: list[KeyframeHint] = []
+    for ts in timestamps:
+        adj = _adjust_timestamp_for_sponsors(ts, sponsors, duration)
+        if adj is not None:
+            targets.append(
+                KeyframeHint(timestamp_seconds=adj, caption=f"Scene at {_format_ts_label(adj)}")
+            )
+    return targets
+
+
 def extract_video_frames(
     video: VideoData,
     out_dir: Path,
@@ -352,19 +595,59 @@ def extract_video_frames(
     sponsor_segments: list[SponsorSegment] | None = None,
     dedup: bool = True,
     dedup_threshold: int = 6,
+    frame_width: int = 1280,
+    dedup_window: int = 4,
+    local_media_path: Path | None = None,
+    scene_detect: bool = False,
+    scene_threshold: float = 0.30,
+    start_seconds: float | None = None,
+    end_seconds: float | None = None,
 ) -> list[ExtractedFrame]:
-    """Extract PNG frames at key timestamps via cache/stream-seek, with download fallback and dedup."""
+    """Extract PNG frames via disk cache, local file, or YouTube stream-seek with dedup."""
     effective_sponsors = (
         sponsor_segments
         if sponsor_segments is not None
         else getattr(video, "sponsor_segments", None)
     )
-    targets = select_target_keyframes(
-        video,
-        hints=hints,
-        max_frames=max_frames,
-        sponsor_segments=effective_sponsors,
-    )
+    sponsors_list = list(effective_sponsors or [])
+    ffmpeg_exe = shutil.which("ffmpeg")
+
+    cmd_prefix: list[str] | None = None
+    resolved_stream = ""
+    if local_media_path is not None:
+        resolved_stream = str(local_media_path)
+    elif scene_detect and hints is None and ffmpeg_exe:
+        cmd_prefix = _find_yt_dlp_cmd()
+        resolved_stream = (stream_url or "").strip()
+        if not resolved_stream and cmd_prefix is not None:
+            resolved_stream = _resolve_stream_url(cmd_prefix, video.canonical_url) or ""
+
+    targets: list[KeyframeHint] = []
+    if scene_detect and hints is None and ffmpeg_exe and resolved_stream:
+        scene_ts = detect_scene_timestamps(
+            resolved_stream,
+            ffmpeg_exe,
+            threshold=scene_threshold,
+            max_frames=max_frames,
+            start_seconds=start_seconds,
+            end_seconds=end_seconds,
+        )
+        if scene_ts:
+            targets = _scene_targets_from_timestamps(
+                scene_ts,
+                sponsors_list,
+                end_seconds if end_seconds is not None else video.duration_seconds,
+            )
+
+    if not targets:
+        targets = select_target_keyframes(
+            video,
+            hints=hints,
+            max_frames=max_frames,
+            sponsor_segments=effective_sponsors,
+            start_seconds=start_seconds,
+            end_seconds=end_seconds,
+        )
     if not targets:
         return []
 
@@ -386,23 +669,52 @@ def extract_video_frames(
         else:
             missing_targets.append(hint)
 
-    ffmpeg_exe = shutil.which("ffmpeg")
     if not missing_targets:
         ordered = _order_frames_by_targets(targets, frame_map)
         return (
-            deduplicate_frames(ordered, out_dir, ffmpeg_exe=ffmpeg_exe, threshold=dedup_threshold)
+            deduplicate_frames(
+                ordered,
+                out_dir,
+                ffmpeg_exe=ffmpeg_exe,
+                threshold=dedup_threshold,
+                dedup_window=dedup_window,
+            )
             if dedup
             else ordered
         )
 
     if not ffmpeg_exe:
+        return _order_frames_by_targets(targets, frame_map)
+
+    if local_media_path is not None:
+        local_frames = _extract_from_input(
+            ffmpeg_exe,
+            str(local_media_path),
+            missing_targets,
+            assets_dir,
+            video.video_id,
+            max_workers=max_workers,
+            frame_width=frame_width,
+        )
+        for frame in local_frames:
+            frame_map[frame.relative_path] = frame
         ordered = _order_frames_by_targets(targets, frame_map)
+        if dedup:
+            return deduplicate_frames(
+                ordered,
+                out_dir,
+                ffmpeg_exe=ffmpeg_exe,
+                threshold=dedup_threshold,
+                dedup_window=dedup_window,
+            )
         return ordered
 
-    cmd_prefix = _find_yt_dlp_cmd()
-    resolved_stream = (stream_url or "").strip()
-    if not resolved_stream and cmd_prefix is not None:
-        resolved_stream = _resolve_stream_url(cmd_prefix, video.canonical_url) or ""
+    if cmd_prefix is None:
+        cmd_prefix = _find_yt_dlp_cmd()
+    if not resolved_stream:
+        resolved_stream = (stream_url or "").strip()
+        if not resolved_stream and cmd_prefix is not None:
+            resolved_stream = _resolve_stream_url(cmd_prefix, video.canonical_url) or ""
 
     fast_frames: list[ExtractedFrame] = []
     if resolved_stream:
@@ -414,6 +726,7 @@ def extract_video_frames(
             video.video_id,
             timeout_seconds=15,
             max_workers=max_workers,
+            frame_width=frame_width,
         )
         for frame in fast_frames:
             frame_map[frame.relative_path] = frame
@@ -456,6 +769,7 @@ def extract_video_frames(
                         assets_dir,
                         video.video_id,
                         max_workers=max_workers,
+                        frame_width=frame_width,
                     )
                     for frame in fb_frames:
                         frame_map[frame.relative_path] = frame
@@ -467,5 +781,6 @@ def extract_video_frames(
             out_dir,
             ffmpeg_exe=ffmpeg_exe,
             threshold=dedup_threshold,
+            dedup_window=dedup_window,
         )
     return ordered

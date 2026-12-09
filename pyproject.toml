@@ -22,12 +22,14 @@ media = [
 ]
 whisper = [
     "faster-whisper>=1.1.0",
+    "av<19",
 ]
 all = [
     "google-genai>=1.0.0",
     "yt-dlp>=2025.0.0",
     "markitdown[youtube-transcription]>=0.1.0",
     "faster-whisper>=1.1.0",
+    "av<19",
 ]
 
 [project.scripts]

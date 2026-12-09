@@ -1,17 +1,17 @@
-# YouTube to Knowledge Markdown (`youtube-to-md`)
+# YouTube & Local Media to Knowledge Markdown (`youtube-to-md`)
 
-Bir veya daha fazla YouTube videosunu (veya playlist'i) zaman damgalı, görselleri ve kod bloklarını içeren UTF-8 Markdown bilgi notlarına (`.md`) dönüştüren hibrit CLI aracı.
+Bir veya daha fazla YouTube videosunu, playlist'i ya da yerel video/ses dosyasını (`.mp4`, `.mkv`, `.webm`, `.mov`, `.mp3`, `.wav`, `.m4a`) zaman damgalı, görselleri ve kod bloklarını içeren UTF-8 Markdown bilgi notlarına (`.md`) dönüştüren hibrit CLI aracı.
 
 ## Özellikler
 
-- **Katman 0 — Metadata, SponsorBlock & Playlist (`yt-dlp`):** Video başlığı, kanal, süre, YouTube bölümleri (`chapters`), playlist URL çözümleme (`--flat-playlist`, `--expand-playlist`, `--reverse-playlist`), `--skip-sponsors` ile SponsorBlock (`sponsor`/`selfpromo`/`interaction`) ayrıştırma, `--archive-file` ile artımlı devam etme ve parmak izi doğrulamalı yerel JSON önbelleği (`.yt2md_cache/`).
-- **Katman 1 — Hibrit Transkripsiyon (`youtube-transcript-api` + `MarkItDown` + `faster-whisper`):**
-  - Önce hızlı ve ücretsiz altyazı çekimi (`youtube-transcript-api`, ardından `markitdown[youtube-transcription]`).
-  - Altyazı yoksa (veya `--transcript-backend whisper` seçilirse) `yt-dlp` ile sesi indirip yerel `faster-whisper` (veya `GEMINI_API_KEY` varsa Gemini Files API) ile tüm konuşmayı zaman damgalı metne dönüştürür; `--skip-sponsors` ile sponsor aralıklarındaki segmentler elenir.
+- **Katman 0 — Metadata, SponsorBlock, Yerel Medya & Playlist (`yt-dlp` / `ffprobe`):** Video başlığı, kanal, süre, YouTube bölümleri (`chapters`), playlist URL çözümleme (`--flat-playlist`, `--expand-playlist`, `--reverse-playlist`), `--skip-sponsors` ile SponsorBlock (`sponsor`/`selfpromo`/`interaction`) ayrıştırma, `--archive-file` ile artımlı devam etme, yerel medya dosyaları için `ffprobe` metadata okuma ve parmak izi doğrulamalı yerel JSON önbelleği (`.yt2md_cache/`).
+- **Katman 1 — Hibrit Transkripsiyon & Zaman Penceresi (`youtube-transcript-api` + `MarkItDown` + `faster-whisper`):**
+  - Önce hızlı ve ücretsiz altyazı çekimi (`youtube-transcript-api`, ardından `markitdown[youtube-transcription]`); yerel dosyalarda önce yan altyazı (`.srt`/`.vtt`), yoksa `faster-whisper` (`av<19` uyumlu) çalıştırılır.
+  - Altyazı yoksa (veya `--transcript-backend whisper` seçilirse) `yt-dlp` ile sesi indirip yerel `faster-whisper` (veya `GEMINI_API_KEY` varsa Gemini Files API) ile tüm konuşmayı zaman damgalı metne dönüştürür; `--skip-sponsors` ile sponsor aralıklarındaki segmentler elenir ve `--from` / `--to` ile orijinal zaman damgaları korunarak belirli bir zaman aralığına odaklanılır.
 - **Katman 2 — Paralel Multimodal Görsel & Kod Analizi (`OpenCode NVIDIA NIM` varsayılan + `google-genai` opsiyonel + `ffmpeg`):**
-  - Varsayılan olarak yerel OpenCode CLI (`--llm-provider opencode`) üzerinden NVIDIA NIM (`nemotron-3.5-super-vl-120b-a12b` kare okuma + `nemotron-3-ultra-550b-a55b` tam zaman çizelgesi sentezi) kullanır; geçici HTTP 429/502/503/504 ve zaman aşımı hatalarında üstel geri çekilme (exponential backoff + jitter), paralel VLM batch (`--vlm-workers 3`) ve kısmi batch koruması uygular. `--llm-provider gemini` ile Gemini API, `--no-llm` / `--llm-provider none` ile deterministik yerel mod desteklenir.
-  - `--extract-frames` (veya `--mode visual-code`) ile bölüm ofsetli (`+4s`, bölümlü videolarda otomatik `10..16` kare veya `--max-frames N`) `.png` karelerini paralel `ThreadPoolExecutor` (`--frame-workers 4`) ve disk önbelleğiyle `assets/<video_id>/` altına çıkarır, dHash algısal tekilleştirme (`--no-dedup-frames` ile kapatılabilir) uygular, konu içine tekil olarak gömer ve en alta katlanabilir tam zaman damgalı transkript (`--no-full-transcript` ile gizlenebilir) ekler.
-- **Çapraz Sentez (`cross-video-synthesis.md`) & Kasa Önayarları:** Çoklu videolarda `--workers 2` ile eşzamanlı işleme, `10+` videoda önbellekli Map-Reduce sentezi; `--vault-preset obsidian|bilig` ve `--vault-index` (Obsidian/Bilig kavram indeksi; `BILIG_VAULT_DIR` ile özelleştirilebilir) ile kasa kavramlarıyla eşleşen `[[wikilink]]` bağlantıları ve atomik yazım uygular.
+  - Varsayılan olarak yerel OpenCode CLI (`--llm-provider opencode`) üzerinden NVIDIA NIM (`nemotron-3.5-super-vl-120b-a12b` kare okuma + `nemotron-3-ultra-550b-a55b` tam zaman çizelgesi sentezi) kullanır; `--why` ile odak sorusu/hedefi (`why_fp` önbellek ayrımıyla), uzun videolarda `15s` örtüşmeli (overlap) kronolojik parça sentezi, `--grid` ile geçici `2x2` VLM contact sheet birleştirme, geçici HTTP 429/502/503/504 ve zaman aşımı hatalarında üstel geri çekilme (exponential backoff + jitter), paralel VLM batch (`--vlm-workers 3`) ve kısmi batch koruması uygular. `--llm-provider gemini` ile Gemini API, `--no-llm` / `--llm-provider none` ile deterministik yerel mod desteklenir.
+  - `--extract-frames` (veya `--mode visual-code`) ile bölüm ofsetli (`+4s`, bölümlü videolarda otomatik `10..16`, `>=30 dk` videolarda `20`'ye kadar; bölümsüzde süreye göre `10..16`, `--fast` ile `6` veya `--max-frames N`) ya da `--scene-detect` ile sahne değişimi algılamalı `.png` karelerini (`--frame-width`, varsayılan `1280`) paralel `ThreadPoolExecutor` (`--frame-workers 4`) ve disk önbelleğiyle `assets/<video_id>/` altına çıkarır, kayan pencereli dHash algısal tekilleştirme (`--dedup-window 4`, `--no-dedup-frames` ile kapatılabilir) uygular, konu içine tekil olarak gömer ve en alta katlanabilir tam zaman damgalı transkript (`--no-full-transcript` ile gizlenebilir) ekler.
+- **Ön Kontrol (`--doctor`), Çapraz Sentez (`cross-video-synthesis.md`) & Kasa Önayarları:** `--doctor` ile `python`, `ffmpeg`, `ffprobe`, `yt-dlp`, `opencode`, API anahtarları, `faster_whisper` ve önbellek yazılabilirliği ağ çağrısı olmadan denetlenir. Çoklu videolarda `--workers 2` ile eşzamanlı işleme, `10+` videoda önbellekli Map-Reduce sentezi; `--vault-preset obsidian|bilig` ve `--vault-index` (Obsidian/Bilig kavram indeksi; `BILIG_VAULT_DIR` ile özelleştirilebilir) ile kasa kavramlarıyla eşleşen `[[wikilink]]` bağlantıları ve atomik yazım uygular.
 
 ## Hızlı Başlangıç (Sıfırdan Kurulum)
 
@@ -24,7 +24,7 @@ cd youtube-to-md
 py -3 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 
-# Tüm özellikler (yt-dlp + MarkItDown + faster-whisper + Gemini SDK)
+# Tüm özellikler (yt-dlp + MarkItDown + faster-whisper + av<19 + Gemini SDK)
 pip install -e ".[all]"
 # Veya yalnızca hızlı/deterministik altyazı modu için:
 # pip install -e .
@@ -58,17 +58,23 @@ pip install -e ".[all]"
 ## Kullanım Örnekleri
 
 ```powershell
+# Kurulum ve ortam ön kontrolü (ağ/LLM çağrısı yapmaz)
+yt2md --doctor
+
 # Tek video bilgi notu (otomatik altyazı/ses + OpenCode NVIDIA NIM varsayılan analiz; --llm-provider gemini opsiyonel)
 yt2md "https://www.youtube.com/watch?v=aircAruvnKk" --mode knowledge
 
-# Görsel, kod ve ekran görüntülerini (.png) çıkararak teknik not üretme (SponsorBlock atlama + paralel kare/VLM)
-yt2md "https://www.youtube.com/watch?v=aircAruvnKk" --mode visual-code --extract-frames --skip-sponsors
+# Zaman aralığı (--from / --to), odak sorusu (--why) ve 2x2 VLM contact sheet (--grid) ile teknik not
+yt2md "https://www.youtube.com/watch?v=P8el5nP-pBA" --from 00:30 --to 05:00 --why "Sadece kurulum komutlarını çıkar" --grid --mode visual-code --extract-frames --skip-sponsors
+
+# Yerel video/ses dosyası (.mp4/.mkv/.webm/.mov/.mp3/.wav/.m4a + yan .srt/.vtt veya faster-whisper)
+yt2md "C:\videolar\ders.mp4" --mode visual-code --extract-frames --scene-detect
 
 # Hızlı soğuk multimodal profil (--fast: 6 kare + VLM modeliyle hızlı sentez)
 yt2md "https://www.youtube.com/watch?v=aircAruvnKk" --mode visual-code --extract-frames --fast --skip-sponsors
 
-# Paralellik, kare sınırı ve dHash tekilleştirme ayarlarıyla özelleştirilmiş koşu
-yt2md "https://www.youtube.com/watch?v=aircAruvnKk" --mode visual-code --max-frames 14 --frame-workers 4 --vlm-workers 3 --no-dedup-frames
+# Paralellik, kare genişliği, sahne algılama ve kayan pencere dHash ayarlarıyla özelleştirilmiş koşu
+yt2md "https://www.youtube.com/watch?v=aircAruvnKk" --mode visual-code --max-frames 14 --frame-width 1280 --dedup-window 4 --frame-workers 4 --vlm-workers 3
 
 # Gemini API ile analiz ve tam transkripti gizleme
 yt2md "https://www.youtube.com/watch?v=aircAruvnKk" --llm-provider gemini --no-full-transcript

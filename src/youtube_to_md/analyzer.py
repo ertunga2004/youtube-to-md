@@ -191,6 +191,7 @@ def _language_rule(lang: str) -> str:
 def _split_segments_into_chunks(
     video: VideoData,
     max_chunk_chars: int = 28000,
+    overlap_seconds: float = 0.0,
 ) -> list[tuple[float, float, list[TranscriptSegment]]]:
     """Split transcript segments chronologically into <= max_chunk_chars chunks, aligning to chapters when >= 60% full."""
     if not video.segments:
@@ -202,17 +203,9 @@ def _split_segments_into_chunks(
     )
     next_ch_idx = 0
 
-    chunks: list[tuple[float, float, list[TranscriptSegment]]] = []
+    raw_chunks: list[list[TranscriptSegment]] = []
     cur_segs: list[TranscriptSegment] = []
     cur_chars = 0
-
-    def _flush() -> None:
-        if not cur_segs:
-            return
-        start_sec = float(cur_segs[0].start_seconds)
-        last = cur_segs[-1]
-        end_sec = max(start_sec, float(last.start_seconds + max(0.0, last.duration_seconds)))
-        chunks.append((start_sec, end_sec, list(cur_segs)))
 
     for seg in video.segments:
         line = f"[{_format_ts(seg.start_seconds)}] {seg.text}"
@@ -234,14 +227,44 @@ def _split_segments_into_chunks(
             crossed_chapter and cur_chars >= int(0.6 * budget)
         )
         if should_split:
-            _flush()
+            raw_chunks.append(list(cur_segs))
             cur_segs = [seg]
             cur_chars = line_cost
         else:
             cur_segs.append(seg)
             cur_chars += line_cost
 
-    _flush()
+    if cur_segs:
+        raw_chunks.append(list(cur_segs))
+
+    chunks: list[tuple[float, float, list[TranscriptSegment]]] = []
+    for idx, base_segs in enumerate(raw_chunks):
+        chunk_segs = list(base_segs)
+        if overlap_seconds > 0.0 and idx > 0 and raw_chunks[idx - 1]:
+            prev_segs = raw_chunks[idx - 1]
+            cutoff = prev_segs[-1].start_seconds - overlap_seconds
+            tail_candidates = [s for s in prev_segs if s.start_seconds >= cutoff]
+            # Guarantee forward progress: never duplicate the entire previous chunk and cap overlap budget.
+            if len(tail_candidates) >= len(prev_segs):
+                tail_candidates = tail_candidates[1:]
+            max_overlap_chars = max(1, int(0.35 * budget))
+            kept_overlap: list[TranscriptSegment] = []
+            overlap_chars = 0
+            for s in reversed(tail_candidates):
+                scost = len(f"[{_format_ts(s.start_seconds)}] {s.text}") + 1
+                if kept_overlap and overlap_chars + scost > max_overlap_chars:
+                    break
+                kept_overlap.append(s)
+                overlap_chars += scost
+            kept_overlap.reverse()
+            if kept_overlap:
+                chunk_segs = kept_overlap + chunk_segs
+
+        start_sec = float(chunk_segs[0].start_seconds)
+        last = chunk_segs[-1]
+        end_sec = max(start_sec, float(last.start_seconds + max(0.0, last.duration_seconds)))
+        chunks.append((start_sec, end_sec, chunk_segs))
+
     return chunks
 
 
@@ -320,6 +343,17 @@ def _partition_visual_notes(
     return "No visual frame notes matched this time window."
 
 
+def _focus_lens_block(focus_why: str | None) -> str:
+    cleaned = (focus_why or "").strip()
+    if not cleaned:
+        return ""
+    return (
+        f"PRIORITY FOCUS LENS (--why): {cleaned}\n"
+        "Prioritize extracting, verifying, and structuring details that directly serve this goal "
+        "while remaining 100% grounded in the video.\n\n"
+    )
+
+
 def analyze_video_with_opencode(
     video: VideoData,
     frames: "list[ExtractedFrame]",
@@ -334,6 +368,9 @@ def analyze_video_with_opencode(
     progress: bool = True,
     chunk_threshold_chars: int = 55000,
     chunk_target_chars: int = 28000,
+    focus_why: str | None = None,
+    use_grid: bool = False,
+    chunk_overlap_seconds: float = 15.0,
 ) -> AnalysisResult | None:
     """Two-stage OpenCode NVIDIA NIM analysis: parallel VLM frame reading + Ultra synthesis."""
     if not is_opencode_available():
@@ -351,9 +388,12 @@ def analyze_video_with_opencode(
         sampled_segs = list(video.segments)
     tx_fp = compute_fingerprint(*(f"{s.start_seconds:.2f}:{s.text}" for s in sampled_segs))
     fr_fp = compute_fingerprint(*(f"{f.relative_path}:{f.timestamp_seconds:.1f}" for f in frames))
+    why_cleaned = (focus_why or "").strip()
+    why_fp = compute_fingerprint(why_cleaned) if why_cleaned else "none"
+    focus_block = _focus_lens_block(why_cleaned)
     cache_key = (
         f"opencode_{mode}_{_slug_key(vlm_model)}_{_slug_key(synth_model)}"
-        f"_{lang}_f{len(frames)}_{tx_fp}_{fr_fp}"
+        f"_{lang}_f{len(frames)}_{tx_fp}_{fr_fp}_{why_fp}"
     )
     if cache is not None:
         cached = cache.get_json(video.video_id, cache_key)
@@ -376,10 +416,11 @@ def analyze_video_with_opencode(
         ]
         notes_by_pos: dict[int, str] = {}
         uncached: list[tuple[int, int, list[ExtractedFrame], str]] = []
+        grid_tag = "g1" if (use_grid and len(frames) > 1) else "g0"
 
         for pos, (batch_offset, batch) in enumerate(batches):
             batch_cache_key = (
-                f"vlm_batch_{_slug_key(vlm_model)}_{lang}_{batch_offset}_{len(batch)}_{fr_fp}"
+                f"vlm_batch_{_slug_key(vlm_model)}_{lang}_{batch_offset}_{len(batch)}_{fr_fp}_{why_fp}_{grid_tag}"
             )
             cached_batch = cache.get_json(video.video_id, batch_cache_key) if cache else None
             if cached_batch and cached_batch.get("text"):
@@ -389,64 +430,106 @@ def analyze_video_with_opencode(
 
         if uncached:
             vlm_t0 = time.monotonic()
+            grid_sheets_by_pos: dict[int, Path] = {}
+            all_grid_paths: list[Path] = []
+            try:
+                if use_grid and len(frames) > 1:
+                    from youtube_to_md.frames import build_vlm_contact_sheets
 
-            def _run_vlm_batch(
-                pos: int, batch: list[ExtractedFrame], batch_cache_key: str
-            ) -> tuple[int, str]:
-                frame_lines = "\n".join(
-                    f"{idx + 1}. File `{f.relative_path}` | Timestamp [{_format_ts(f.timestamp_seconds)}] | Chapter/Hint: {f.caption}"
-                    for idx, f in enumerate(batch)
-                )
-                vlm_prompt = (
-                    "Inspect each attached screenshot in order and extract concrete technical information.\n"
-                    f"{_language_rule(lang)}\n"
-                    "For EVERY attached image, output one concise bullet block starting with its exact file path:\n"
-                    "- `<relative_path>` ([MM:SS]) | STATUS: INFORMATIVE or SKIP\n"
-                    "  - Mark STATUS: SKIP if the frame is a black transition mask, wipe animation, or pure talking-head with no slide/diagram/UI/code.\n"
-                    "  - If INFORMATIVE, transcribe visible slide titles, diagrams/arrows, exact code/CLI commands, UI labels, and exact numbers/units/scale suffixes (preserve B/M/K, %, $, ° verbatim).\n\n"
-                    f"Video Title: {video.title}\n"
-                    f"Attached frames:\n{frame_lines}"
-                )
-                batch_files = [out_dir_resolved / f.relative_path for f in batch]
-                try:
-                    batch_text = run_opencode_prompt(
-                        prompt=vlm_prompt,
-                        model=vlm_model,
-                        cwd=out_dir_resolved,
-                        files=batch_files,
-                        timeout=180,
+                    uncached_frames = [f for _, _, b, _ in uncached for f in b]
+                    sheets = build_vlm_contact_sheets(
+                        uncached_frames,
+                        out_dir_resolved,
+                        cols=2,
+                        rows=2,
                     )
-                except Exception as exc:  # noqa: BLE001
-                    if progress:
-                        print(
-                            f"Warning: {video.video_id} VLM batch {pos + 1}/{len(batches)} failed: {exc}",
-                            file=sys.stderr,
+                    for sheet_path, _sheet_frames in sheets:
+                        all_grid_paths.append(sheet_path)
+                    if len(sheets) == len(uncached):
+                        for (pos, _offset, _b, _bkey), (sheet_path, _sf) in zip(uncached, sheets):
+                            grid_sheets_by_pos[pos] = sheet_path
+
+                tile_labels = ("Top-Left", "Top-Right", "Bottom-Left", "Bottom-Right")
+
+                def _run_vlm_batch(
+                    pos: int, batch: list[ExtractedFrame], batch_cache_key: str
+                ) -> tuple[int, str]:
+                    sheet_path = grid_sheets_by_pos.get(pos)
+                    if sheet_path is not None and sheet_path.is_file():
+                        frame_lines = "\n".join(
+                            f"{idx + 1}. Tile **{tile_labels[idx]}** -> File `{f.relative_path}` | Timestamp [{_format_ts(f.timestamp_seconds)}] | Chapter/Hint: {f.caption}"
+                            for idx, f in enumerate(batch)
                         )
-                    return pos, f"- [VLM batch {pos + 1} unavailable: {exc}]"
-                if cache is not None:
-                    cache.set_json(video.video_id, batch_cache_key, {"text": batch_text})
-                return pos, batch_text
+                        header_line = (
+                            "Inspect the attached 2x2 contact sheet grid. Each tile corresponds to the exact original file path below:\n"
+                        )
+                        batch_files = [sheet_path]
+                    else:
+                        frame_lines = "\n".join(
+                            f"{idx + 1}. File `{f.relative_path}` | Timestamp [{_format_ts(f.timestamp_seconds)}] | Chapter/Hint: {f.caption}"
+                            for idx, f in enumerate(batch)
+                        )
+                        header_line = (
+                            "Inspect each attached screenshot in order and extract concrete technical information.\n"
+                        )
+                        batch_files = [out_dir_resolved / f.relative_path for f in batch]
 
-            workers = max(1, min(vlm_workers, len(uncached)))
-            if workers == 1:
-                for pos, _offset, batch, bkey in uncached:
-                    r_pos, text = _run_vlm_batch(pos, batch, bkey)
-                    notes_by_pos[r_pos] = text
-            else:
-                with ThreadPoolExecutor(max_workers=workers) as pool:
-                    futures = [
-                        pool.submit(_run_vlm_batch, pos, batch, bkey)
-                        for pos, _offset, batch, bkey in uncached
-                    ]
-                    for fut in as_completed(futures):
-                        r_pos, text = fut.result()
+                    vlm_prompt = (
+                        f"{focus_block}"
+                        f"{header_line}"
+                        f"{_language_rule(lang)}\n"
+                        "For EVERY frame listed below, output one concise bullet block starting with its exact `assets/...` file path:\n"
+                        "- `<relative_path>` ([MM:SS]) | STATUS: INFORMATIVE or SKIP\n"
+                        "  - Mark STATUS: SKIP if the frame is a black transition mask, wipe animation, or pure talking-head with no slide/diagram/UI/code.\n"
+                        "  - If INFORMATIVE, transcribe visible slide titles, diagrams/arrows, exact code/CLI commands, UI labels, and exact numbers/units/scale suffixes (preserve B/M/K, %, $, ° verbatim).\n\n"
+                        f"Video Title: {video.title}\n"
+                        f"Frames:\n{frame_lines}"
+                    )
+                    try:
+                        batch_text = run_opencode_prompt(
+                            prompt=vlm_prompt,
+                            model=vlm_model,
+                            cwd=out_dir_resolved,
+                            files=batch_files,
+                            timeout=180,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        if progress:
+                            print(
+                                f"Warning: {video.video_id} VLM batch {pos + 1}/{len(batches)} failed: {exc}",
+                                file=sys.stderr,
+                            )
+                        return pos, f"- [VLM batch {pos + 1} unavailable: {exc}]"
+                    if cache is not None:
+                        cache.set_json(video.video_id, batch_cache_key, {"text": batch_text})
+                    return pos, batch_text
+
+                workers = max(1, min(vlm_workers, len(uncached)))
+                if workers == 1:
+                    for pos, _offset, batch, bkey in uncached:
+                        r_pos, text = _run_vlm_batch(pos, batch, bkey)
                         notes_by_pos[r_pos] = text
+                else:
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        futures = [
+                            pool.submit(_run_vlm_batch, pos, batch, bkey)
+                            for pos, _offset, batch, bkey in uncached
+                        ]
+                        for fut in as_completed(futures):
+                            r_pos, text = fut.result()
+                            notes_by_pos[r_pos] = text
 
-            if progress:
-                print(
-                    f"[yt2md] {video.video_id}: VLM {len(uncached)}/{len(batches)} batch(es) in {time.monotonic() - vlm_t0:.1f}s",
-                    file=sys.stderr,
-                )
+                if progress:
+                    print(
+                        f"[yt2md] {video.video_id}: VLM {len(uncached)}/{len(batches)} batch(es) in {time.monotonic() - vlm_t0:.1f}s",
+                        file=sys.stderr,
+                    )
+            finally:
+                for gp in all_grid_paths:
+                    try:
+                        gp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
         visual_notes = [notes_by_pos[pos] for pos in range(len(batches)) if pos in notes_by_pos]
 
@@ -458,7 +541,11 @@ def analyze_video_with_opencode(
     full_tx = _build_transcript_context(video.segments, max_chars=2_000_000)
     total_chars = len(full_tx) + len(visual_section)
     chunks = (
-        _split_segments_into_chunks(video, max_chunk_chars=chunk_target_chars)
+        _split_segments_into_chunks(
+            video,
+            max_chunk_chars=chunk_target_chars,
+            overlap_seconds=chunk_overlap_seconds,
+        )
         if total_chars > chunk_threshold_chars
         else []
     )
@@ -510,6 +597,7 @@ def analyze_video_with_opencode(
                 synth_model,
                 lang,
                 str(idx),
+                why_fp,
                 c_tx,
                 *(f.relative_path for f in c_frames),
             )
@@ -544,6 +632,7 @@ def analyze_video_with_opencode(
                 else "None"
             )
             chunk_prompt = (
+                f"{focus_block}"
                 f"{mode_goal}\n"
                 f"Focus strictly on Chronological Part {idx + 1} of {len(chunks)} "
                 f"(time window [{_format_ts(c_start)}] – [{_format_ts(c_end)}]).\n"
@@ -551,12 +640,14 @@ def analyze_video_with_opencode(
                 "Formatting & Quality Rules:\n"
                 "1. Start directly with `### 1. ...` numbered subsections (do NOT repeat the video title as H1/H2).\n"
                 "2. Cover EVERY chapter/topic inside this chronological window in full technical depth.\n"
-                "3. Embed informative frames from this window's Available Frame Markdown Links INLINE "
+                "3. Chunk boundaries may fall mid-sentence — continue seamlessly from the prior chronological window without repeating prior headings.\n"
+                "4. Embed informative frames from this window's Available Frame Markdown Links INLINE "
                 "using `![MM:SS - Açıklama](assets/...)`. Embed each frame path AT MOST ONCE; omit `STATUS: SKIP`.\n"
-                "4. Put real shell/CLI commands or code in ```bash / ```python blocks, and prompts in ```text blocks.\n"
-                "5. Include ```mermaid ONLY for genuine multi-step architectures/pipelines/workflows.\n"
-                "6. Keep numbers, units, and scale suffixes (`B`/`M`/`K`, `%`, `$`) accurate.\n"
-                "7. End with a single JSON code block listing 3–5 domain tags for this part:\n"
+                "5. For visible technical commands, CLI flags, names, URLs, and numbers in frames, cross-check against transcript spelling for high OCR accuracy.\n"
+                "6. Put real shell/CLI commands or code in ```bash / ```python blocks, and prompts in ```text blocks.\n"
+                "7. Include ```mermaid ONLY for genuine multi-step architectures/pipelines/workflows.\n"
+                "8. Keep numbers, units, and scale suffixes (`B`/`M`/`K`, `%`, `$`) accurate.\n"
+                "9. End with a single JSON code block listing 3–5 domain tags for this part:\n"
                 '```json\n{"tags": ["concept-1", "concept-2"]}\n```\n\n'
                 f"Video Title: {video.title}\n"
                 f"Channel: {video.channel}\n"
@@ -659,6 +750,7 @@ def analyze_video_with_opencode(
             else "None"
         )
         synth_prompt = (
+            f"{focus_block}"
             f"{mode_goal}\n"
             f"{lang_rule}\n\n"
             "Formatting & Quality Rules:\n"
@@ -667,11 +759,12 @@ def analyze_video_with_opencode(
             "3. Embed informative frames INLINE directly inside the exact section where that slide/UI/diagram is discussed "
             "using `![MM:SS - Açıklama](assets/...)`. Embed each available frame path AT MOST ONCE across the entire document; "
             "never repeat the same image path in multiple sections, and omit frames marked `STATUS: SKIP`.\n"
-            "4. Put real shell/CLI commands or code in ```bash / ```python blocks, and natural-language chat prompts in ```text blocks "
+            "4. For visible technical commands, CLI flags, names, URLs, and numbers in frames, cross-check against transcript spelling for high OCR accuracy.\n"
+            "5. Put real shell/CLI commands or code in ```bash / ```python blocks, and natural-language chat prompts in ```text blocks "
             "(never put conversational sentences inside ```bash).\n"
-            "5. Include a valid ```mermaid block ONLY when the video genuinely presents a multi-step architecture, data/control pipeline, or state workflow (quote labels with parentheses/special chars, e.g. `A[\"Label (Info)\"]`); never draw decorative Mermaid boxes for plain bullet summaries or score lists.\n"
-            "6. Keep every numeric figure, unit, and scale suffix (e.g., `428B` vs `428M`, `23B` vs `23M`, costs, scores, percentages) 100% consistent across prose, tables, and image alt captions (never convert billions/milyar/`B` into `M`), and avoid mixed-case Turkish typos (e.g., write `Evrim`, never `Evrİm`).\n"
-            "7. End with a single JSON code block listing 5–7 domain-specific tags (no filler words like 'yani', 'sekilde', 'bak'):\n"
+            "6. Include a valid ```mermaid block ONLY when the video genuinely presents a multi-step architecture, data/control pipeline, or state workflow (quote labels with parentheses/special chars, e.g. `A[\"Label (Info)\"]`); never draw decorative Mermaid boxes for plain bullet summaries or score lists.\n"
+            "7. Keep every numeric figure, unit, and scale suffix (e.g., `428B` vs `428M`, `23B` vs `23M`, costs, scores, percentages) 100% consistent across prose, tables, and image alt captions (never convert billions/milyar/`B` into `M`), and avoid mixed-case Turkish typos (e.g., write `Evrim`, never `Evrİm`).\n"
+            "8. End with a single JSON code block listing 5–7 domain-specific tags (no filler words like 'yani', 'sekilde', 'bak'):\n"
             '```json\n{"tags": ["concept-1", "concept-2", "concept-3", "concept-4", "concept-5"]}\n```\n\n'
             f"Video Title: {video.title}\n"
             f"Channel: {video.channel}\n"
@@ -869,13 +962,17 @@ def analyze_video_with_gemini(
     cache: LocalCache | None = None,
     download_fallback: bool = False,
     output_language: str | None = None,
+    focus_why: str | None = None,
 ) -> AnalysisResult | None:
     """Analyze a video with Gemini Interactions API, grounded on its transcript."""
     if not is_gemini_available():
         return None
 
     lang = detect_primary_language(video, output_language)
-    cache_key = f"analysis_{mode}_{model}_{lang}"
+    why_cleaned = (focus_why or "").strip()
+    why_fp = compute_fingerprint(why_cleaned) if why_cleaned else "none"
+    focus_block = _focus_lens_block(why_cleaned)
+    cache_key = f"analysis_{mode}_{model}_{lang}_{why_fp}"
     if cache is not None:
         cached = cache.get_json(video.video_id, cache_key)
         if cached and cached.get("markdown_body"):
@@ -919,6 +1016,7 @@ def analyze_video_with_gemini(
         )
 
     prompt = (
+        f"{focus_block}"
         f"{task_instruction}\n\n"
         "Also append at the very end a single JSON code block listing up to 10 visually "
         "important timestamps (using exact \"MM:SS\" strings, NOT integer math) and 5–7 domain tags:\n"
