@@ -34,6 +34,12 @@
 
 - [x] **T-307**: Live-verify Slice 5 benchmark (`i4B--5r-K-4` fresh `333.12s` with `--skip-sponsors`, disk-warm `frames=0.7s`, and fully cached re-run `1.22s` on 2026-12-08).
 
+## Slice 6: Long-Video Prompt Transport, Chronological Chunking & TR Stopwords
+- [x] **T-401**: Add `--file` prompt transport (`.yt2md_prompt_*.md` inside `cwd` with `finally:` cleanup) when `len(prompt) > 8000` in `src/youtube_to_md/opencode_runner.py` (eliminates Windows `[WinError 206]`).
+- [x] **T-402**: Add chronological chunked synthesis (`_split_segments_into_chunks`, `_renumber_markdown_subsections`, `_partition_visual_notes`, per-chunk `opencode_chunk_*` caching, `synth_timeout=600`, timeline-wide `tx_fp`) in `src/youtube_to_md/analyzer.py`, plus duration-scaled auto `--max-frames` (up to `20` for `>= 1800s`) in `src/youtube_to_md/cli.py`.
+- [x] **T-403**: Expand Turkish conversational filler `_STOPWORDS` (70 words) in `src/youtube_to_md/formatter.py` and add 8 offline tests in `tests/test_slice6_long_video_offline.py` (`51/51` offline tests passing on 2026-12-09).
+- [x] **T-404**: Live-verify Slice 6 on `avenox-test-pack1` (`kZBPF7s0NSc` `21:03` + `44DlRSgMlsg` + `rPlNCav-MmY` in `433.85s`, `3/3` succeeded) and 37-min stress test `BAn-6Cu-cCM` (`37:41`, 3 chunks in `523.18s`, `1,301` lines, `20` subsections, `16/16` unique PNGs).
+
 ## Remaining Open Tasks
 - [ ] **T-301**: Run live E2E acceptance for `--expand-playlist` / `--reverse-playlist` and 10+ video Map-Reduce synthesis.
 - [ ] **T-304**: Live-verify `--download-fallback` (unlisted video) and `MarkItDown` fallback paths.

@@ -504,11 +504,17 @@ def main(argv: list[str] | None = None) -> int:
             if args.fixture_dir is None
             else args.language
         )
-        effective_max_frames = (
-            args.max_frames
-            if args.max_frames is not None
-            else (6 if args.fast else (min(max(len(video.chapters), 10), 16) if video.chapters else 10))
-        )
+        if args.max_frames is not None:
+            effective_max_frames = args.max_frames
+        elif args.fast:
+            effective_max_frames = 6
+        elif video.chapters:
+            cap = 20 if video.duration_seconds >= 1800 else 16
+            effective_max_frames = min(max(len(video.chapters), 10), cap)
+        elif video.duration_seconds > 0:
+            effective_max_frames = min(16, max(10, int(video.duration_seconds // 180)))
+        else:
+            effective_max_frames = 10
 
         analysis: AnalysisResult | None = None
         frames: list[ExtractedFrame] = []

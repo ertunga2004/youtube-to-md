@@ -7,12 +7,15 @@ import os
 import random
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
+from uuid import uuid4
 
 DEFAULT_VLM_MODEL = "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b"
 DEFAULT_SYNTH_MODEL = "nvidia/nvidia/nemotron-3-ultra-550b-a55b"
 _NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
+_MAX_CLI_PROMPT_CHARS = 8000
 
 _TRANSIENT_MARKERS = (
     "429",
@@ -208,30 +211,47 @@ def run_opencode_prompt(
             file_arg = str(resolved_file)
         argv.extend(["--file", file_arg])
 
-    argv.append(prompt)
-
+    prompt_file_path: Path | None = None
     env = _build_isolated_env()
     retries = max(0, max_retries)
-    for attempt in range(retries + 1):
-        try:
-            proc = subprocess.run(
-                argv,
-                cwd=str(cwd_resolved),
-                env=env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                timeout=timeout,
-                check=False,
+
+    try:
+        if len(prompt) <= _MAX_CLI_PROMPT_CHARS:
+            argv.append(prompt)
+        else:
+            prompt_file_path = cwd_resolved / (
+                f".yt2md_prompt_{os.getpid()}_{threading.get_ident()}_{uuid4().hex[:8]}.md"
             )
-            return _parse_opencode_json_output(
-                proc.stdout, proc.returncode, stderr=proc.stderr
+            prompt_file_path.write_text(prompt, encoding="utf-8")
+            argv.extend(["--file", prompt_file_path.name])
+            argv.append(
+                "Follow all instructions, formatting rules, and source context in the "
+                "attached prompt file verbatim and produce the final output directly."
             )
-        except Exception as exc:
-            if attempt >= retries or not _is_transient_error(exc):
-                raise
-            delay = min(30.0, backoff_base ** attempt) + random.uniform(0.0, 0.25)
-            time.sleep(delay)
+
+        for attempt in range(retries + 1):
+            try:
+                proc = subprocess.run(
+                    argv,
+                    cwd=str(cwd_resolved),
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=timeout,
+                    check=False,
+                )
+                return _parse_opencode_json_output(
+                    proc.stdout, proc.returncode, stderr=proc.stderr
+                )
+            except Exception as exc:
+                if attempt >= retries or not _is_transient_error(exc):
+                    raise
+                delay = min(30.0, backoff_base ** attempt) + random.uniform(0.0, 0.25)
+                time.sleep(delay)
+    finally:
+        if prompt_file_path is not None:
+            prompt_file_path.unlink(missing_ok=True)
 
     raise RuntimeError("OpenCode invocation failed after retries.")
