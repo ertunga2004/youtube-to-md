@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
-DEFAULT_VLM_MODEL = "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b"
+DEFAULT_VLM_MODEL = "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
 DEFAULT_SYNTH_MODEL = "nvidia/nvidia/nemotron-3-ultra-550b-a55b"
 _NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
 _MAX_CLI_PROMPT_CHARS = 8000

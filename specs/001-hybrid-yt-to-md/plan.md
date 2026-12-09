@@ -23,7 +23,7 @@
 
 ### Slice 4 — OpenCode NVIDIA NIM Multimodal Pipeline & Turkish UX (`77932d5`)
 - **OpenCode Runner (`opencode_runner.py`):** Process-isolated native `opencode.exe` runner (`OPENCODE_PURE=1`, `stdin=DEVNULL`, tools/MCP/skills denied, pinned to NVIDIA NIM `https://integrate.api.nvidia.com/v1`, `nvidia/*` allowlist).
-- **Two-Stage Multimodal Analysis:** Default `--llm-provider opencode` using `nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b` (batches of 4 PNGs) + `nvidia/nvidia/nemotron-3-ultra-550b-a55b` (full-timeline synthesis + tags, fallback to VLM model).
+- **Two-Stage Multimodal Analysis:** Default `--llm-provider opencode` using `nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning` (VLM, updated from `nemotron-3.5-super-vl-120b-a12b` after 2026-12-09 OCR/speed benchmark; batches of 4 PNGs) + `nvidia/nvidia/nemotron-3-ultra-550b-a55b` (full-timeline synthesis + tags, fallback to VLM model).
 - **Visual & Formatting Polish:** Smart `+4s` chapter settled offset + even sampling (`--max-frames 10`), Turkish ASCII transliteration in `slugify_ascii()`, Turkish UI headings, inline image deduplication against bottom gallery, and collapsible `<details>` full transcript (`--no-full-transcript`).
 
 ## 2. Remaining Open Work

@@ -12,7 +12,7 @@ Tek başına ham altyazı araçları (`markitdown`) altyazısız videolarda baş
 
 ### Senaryo 1: Tek Videodan Yapılandırılmış Bilgi Notu
 - **Girdi:** Bir YouTube video URL'si ve çıktı modu (`knowledge`, `transcript`, `visual-code`).
-- **Beklenen Sonuç:** Sistem video metadatası ile birlikte hibrit transkripti (`youtube-transcript-api` -> `MarkItDown` -> `faster-whisper`) ve varsayılan OpenCode NVIDIA NIM (`nemotron-3.5-super-vl-120b-a12b` + `nemotron-3-ultra-550b-a55b`, opsiyonel `--llm-provider gemini` veya `--no-llm`) analizini birleştirerek zaman damgalı, Türkçe/İngilizce başlıklı ve `<details>` tam transkriptli bir `.md` dosyası üretir.
+- **Beklenen Sonuç:** Sistem video metadatası ile birlikte hibrit transkripti (`youtube-transcript-api` -> `MarkItDown` -> `faster-whisper`) ve varsayılan OpenCode NVIDIA NIM (`nemotron-3-nano-omni-30b-a3b-reasoning` kare okuma + `nemotron-3-ultra-550b-a55b` sentez, opsiyonel `--llm-provider gemini` veya `--no-llm`) analizini birleştirerek zaman damgalı, Türkçe/İngilizce başlıklı ve `<details>` tam transkriptli bir `.md` dosyası üretir.
 
 ### Senaryo 2: Altyazısız veya Görsel Ağırlıklı Video
 - **Girdi:** Altyazısı kapalı bir yazılım dersi veya slayt/terminal sunumu URL'si (`--mode visual-code --extract-frames`).
