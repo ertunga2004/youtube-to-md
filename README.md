@@ -11,19 +11,49 @@ Bir veya daha fazla YouTube videosunu (veya playlist'i) zaman damgalı, görsell
 - **Katman 2 — Paralel Multimodal Görsel & Kod Analizi (`OpenCode NVIDIA NIM` varsayılan + `google-genai` opsiyonel + `ffmpeg`):**
   - Varsayılan olarak yerel OpenCode CLI (`--llm-provider opencode`) üzerinden NVIDIA NIM (`nemotron-3.5-super-vl-120b-a12b` kare okuma + `nemotron-3-ultra-550b-a55b` tam zaman çizelgesi sentezi) kullanır; geçici HTTP 429/502/503/504 ve zaman aşımı hatalarında üstel geri çekilme (exponential backoff + jitter), paralel VLM batch (`--vlm-workers 3`) ve kısmi batch koruması uygular. `--llm-provider gemini` ile Gemini API, `--no-llm` / `--llm-provider none` ile deterministik yerel mod desteklenir.
   - `--extract-frames` (veya `--mode visual-code`) ile bölüm ofsetli (`+4s`, bölümlü videolarda otomatik `10..16` kare veya `--max-frames N`) `.png` karelerini paralel `ThreadPoolExecutor` (`--frame-workers 4`) ve disk önbelleğiyle `assets/<video_id>/` altına çıkarır, dHash algısal tekilleştirme (`--no-dedup-frames` ile kapatılabilir) uygular, konu içine tekil olarak gömer ve en alta katlanabilir tam zaman damgalı transkript (`--no-full-transcript` ile gizlenebilir) ekler.
-- **Çapraz Sentez (`cross-video-synthesis.md`) & Kasa Önayarları:** Çoklu videolarda `--workers 2` ile eşzamanlı işleme, `10+` videoda önbellekli Map-Reduce sentezi; `--vault-preset bilig|obsidian` ve `--vault-index` (`bilig` önayarında `c:/bilig/knowledge/index.md` otomatik) ile kasa kavramlarıyla eşleşen `[[wikilink]]` bağlantıları ve atomik yazım uygular.
+- **Çapraz Sentez (`cross-video-synthesis.md`) & Kasa Önayarları:** Çoklu videolarda `--workers 2` ile eşzamanlı işleme, `10+` videoda önbellekli Map-Reduce sentezi; `--vault-preset obsidian|bilig` ve `--vault-index` (Obsidian/Bilig kavram indeksi; `BILIG_VAULT_DIR` ile özelleştirilebilir) ile kasa kavramlarıyla eşleşen `[[wikilink]]` bağlantıları ve atomik yazım uygular.
 
-## Kurulum
+## Hızlı Başlangıç (Sıfırdan Kurulum)
 
+### 1. Depoyu Klonla ve Sanal Ortam Kur (Python 3.11+)
+
+**Windows (PowerShell):**
 ```powershell
-# Temel kurulum (altyazı + çevrimdışı testler)
-pip install -e .
+git clone https://github.com/ertunga2004/youtube-to-md.git
+cd youtube-to-md
+py -3 -m venv .venv
+.\.venv\Scripts\Activate.ps1
 
-# Tüm özellikler (Gemini AI + yt-dlp + MarkItDown + faster-whisper)
+# Tüm özellikler (yt-dlp + MarkItDown + faster-whisper + Gemini SDK)
+pip install -e ".[all]"
+# Veya yalnızca hızlı/deterministik altyazı modu için:
+# pip install -e .
+```
+
+**macOS / Linux:**
+```bash
+git clone https://github.com/ertunga2004/youtube-to-md.git
+cd youtube-to-md
+python3 -m venv .venv
+source .venv/bin/activate
 pip install -e ".[all]"
 ```
 
-> **Not:** Kare çıkarımı (`--extract-frames`) ve dHash tekilleştirme için sistemde `ffmpeg`, varsayılan multimodal analiz için yerel `opencode` CLI kurulu olmalıdır. Opsiyonel Gemini multimodal analiz (`--llm-provider gemini`) için `.env.example` dosyasını `.env` olarak kopyalayıp `GEMINI_API_KEY` değerini tanımlayın.
+### 2. Kare Çıkarımı İçin `ffmpeg` Kurulumu (Opsiyonel ama `--extract-frames` İçin Gerekli)
+
+- **Windows:** `winget install Gyan.FFmpeg`
+- **macOS:** `brew install ffmpeg`
+- **Ubuntu/Debian:** `sudo apt install ffmpeg`
+
+### 3. Çalışma Modunu Seç (3 Seçenek)
+
+| Seçenek | Gereksinim | Komut / Kurulum | Ne Üretir? |
+|---|---|---|---|
+| **A. Sıfır Anahtar (Hızlı Yerel Mod)** | Ekstra API/CLI yok | `--no-llm` (veya hiçbir anahtar yoksa otomatik) | Altyazıdan bölüm/anahtar kelime özeti + tam zaman damgalı transkript (`~3–4s`) |
+| **B. OpenCode + NVIDIA NIM *(Varsayılan AI)*** | Yerel `opencode` CLI + NVIDIA NIM API anahtarı | `npm i -g @opencode/cli` ve `.env` veya ortamda `NVIDIA_API_KEY` | Kare okuma (`nemotron-3.5-super-vl-120b`) + tam zaman çizelgesi sentezi (`nemotron-3-ultra-550b`) + inline PNG + Mermaid |
+| **C. Google Gemini API** | `.env` içinde `GEMINI_API_KEY` | `.env.example` dosyasını `.env` yapıp `--llm-provider gemini` ekleyin | Doğrudan YouTube URL multimodal analiz (`gemini-4-hydrogen`) + kare çıkarımı |
+
+> **İpucu:** Windows'ta hiç terminal komutu yazmadan denemek için [`baslaticilar/`](baslaticilar/README.md) klasöründeki `.cmd` dosyalarına (`convert-visual-code.cmd`, `convert-url.cmd`, `run-offline-tests.cmd`) çift tıklayabilirsiniz.
 
 ## Kullanım Örnekleri
 
@@ -49,8 +79,8 @@ yt2md "https://www.youtube.com/watch?v=VIDEO_ID" --transcript-backend whisper --
 # Playlist veya &list= içeren URL'yi arşiv dosyasıyla artımlı/paralel işleme
 yt2md "https://www.youtube.com/watch?v=VIDEO_ID&list=PL..." --expand-playlist --reverse-playlist --workers 2 --archive-file processed.txt --out-dir ./notes
 
-# Bilig / Obsidian kasasına doğrudan aktarım (kavram indeksinden otomatik wikilink eşleme)
-yt2md "https://www.youtube.com/watch?v=aircAruvnKk" --vault-preset bilig --mode visual-code --extract-frames --skip-sponsors
+# Obsidian kasasına doğrudan aktarım (kavram indeksinden otomatik wikilink eşleme)
+yt2md "https://www.youtube.com/watch?v=aircAruvnKk" --vault-preset obsidian --vault-index ./vault/index.md --out-dir ./vault/Inbox --mode visual-code --extract-frames --skip-sponsors
 
 # Çevrimdışı deterministik demo (fixture)
 $env:PYTHONPATH="src"; py -3 -m youtube_to_md.cli --url-file tests\fixtures\sample_urls.txt --fixture-dir tests\fixtures --out-dir output-demo

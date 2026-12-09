@@ -913,5 +913,98 @@ class TestSlice5PolishQuality(unittest.TestCase):
         self.assertIn("Evrİm", synth_p)
 
 
+class TestSlice5PublicOnboarding(unittest.TestCase):
+    def test_provider_fallback_notices_printed_to_stderr(self) -> None:
+        import io
+        from contextlib import redirect_stderr
+        from youtube_to_md.metadata import VideoMetadata
+
+        video_meta = VideoMetadata(
+            video_id="onboard0001",
+            title="Onboarding Notice",
+            channel="Ch",
+            duration_seconds=60.0,
+        )
+        video_data = VideoData(
+            video_id="onboard0001",
+            canonical_url="https://www.youtube.com/watch?v=onboard0001",
+            title="Onboarding Notice",
+            channel="Ch",
+            duration_seconds=60.0,
+            segments=[TranscriptSegment(0.0, 5.0, "Sample transcript line")],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            err_none = io.StringIO()
+            with (
+                patch("youtube_to_md.cli.fetch_video_metadata", return_value=video_meta),
+                patch("youtube_to_md.cli.fetch_transcript_with_fallback", return_value=video_data),
+                patch("youtube_to_md.cli.is_opencode_available", return_value=False),
+                patch("youtube_to_md.cli.is_gemini_available", return_value=False),
+                redirect_stderr(err_none),
+            ):
+                rc_none = main(["onboard0001", "--mode", "knowledge", "--no-cache", "--out-dir", str(out_dir)])
+            self.assertEqual(rc_none, 0)
+            self.assertIn("No LLM provider configured", err_none.getvalue())
+
+            err_gem = io.StringIO()
+            with (
+                patch("youtube_to_md.cli.fetch_video_metadata", return_value=video_meta),
+                patch("youtube_to_md.cli.fetch_transcript_with_fallback", return_value=video_data),
+                patch("youtube_to_md.cli.is_opencode_available", return_value=False),
+                patch("youtube_to_md.cli.is_gemini_available", return_value=True),
+                patch(
+                    "youtube_to_md.cli.analyze_video_with_gemini",
+                    return_value=AnalysisResult(markdown_body="### 1. Özet\n\nGemini.", model_used="gemini-4-hydrogen"),
+                ),
+                redirect_stderr(err_gem),
+            ):
+                rc_gem = main(["onboard0001", "--mode", "knowledge", "--no-cache", "--out-dir", str(out_dir)])
+            self.assertEqual(rc_gem, 0)
+            self.assertIn("falling back to Gemini API", err_gem.getvalue())
+
+    def test_bilig_vault_dir_env_overrides_out_dir_and_index(self) -> None:
+        import os
+        from youtube_to_md.metadata import VideoMetadata
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vault_root = Path(tmp) / "custom-bilig"
+            idx = vault_root / "knowledge" / "index.md"
+            idx.parent.mkdir(parents=True, exist_ok=True)
+            idx.write_text("- [Ajan Ekibi](concepts/ajan-ekibi.md)\n", encoding="utf-8")
+
+            video_meta = VideoMetadata(
+                video_id="biligEnv001",
+                title="Bilig Env Test",
+                channel="Ch",
+                duration_seconds=60.0,
+            )
+            video_data = VideoData(
+                video_id="biligEnv001",
+                canonical_url="https://www.youtube.com/watch?v=biligEnv001",
+                title="Bilig Env Test",
+                channel="Ch",
+                duration_seconds=60.0,
+                segments=[TranscriptSegment(0.0, 5.0, "Merhaba ajan ekibi")],
+            )
+
+            with (
+                patch.dict(os.environ, {"BILIG_VAULT_DIR": str(vault_root)}),
+                patch("youtube_to_md.cli.fetch_video_metadata", return_value=video_meta),
+                patch("youtube_to_md.cli.fetch_transcript_with_fallback", return_value=video_data),
+                patch("youtube_to_md.cli.is_opencode_available", return_value=False),
+                patch("youtube_to_md.cli.is_gemini_available", return_value=False),
+                patch("youtube_to_md.formatter.extract_keywords", return_value=["ajan ekibi"]),
+            ):
+                rc = main(["biligEnv001", "--vault-preset", "bilig", "--no-llm", "--no-cache"])
+
+            self.assertEqual(rc, 0)
+            expected_note = vault_root / "📥 000-Inbox" / "YouTube" / "biligEnv001-bilig-env-test.md"
+            self.assertTrue(expected_note.is_file())
+            content = expected_note.read_text(encoding="utf-8")
+            self.assertIn("[[Ajan Ekibi]]", content)
+
+
 if __name__ == "__main__":
     unittest.main()

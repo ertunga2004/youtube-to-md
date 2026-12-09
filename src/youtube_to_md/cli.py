@@ -291,9 +291,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.print_help(sys.stderr)
         return 1
 
+    bilig_root = Path(os.environ.get("BILIG_VAULT_DIR", "c:/bilig"))
     if args.out_dir is None:
         if args.vault_preset == "bilig":
-            args.out_dir = Path("c:/bilig/📥 000-Inbox/YouTube")
+            args.out_dir = bilig_root / "📥 000-Inbox" / "YouTube"
         else:
             args.out_dir = Path("output")
 
@@ -388,6 +389,25 @@ def main(argv: list[str] | None = None) -> int:
     else:
         effective_provider = "none"
 
+    if (
+        args.fixture_dir is None
+        and not args.no_llm
+        and args.mode != "transcript"
+        and args.llm_provider != "none"
+    ):
+        if args.llm_provider == "opencode" and effective_provider == "gemini":
+            print(
+                f"[yt2md] Note: OpenCode CLI not found; falling back to Gemini API (--model {args.model}).",
+                file=sys.stderr,
+            )
+        elif effective_provider == "none":
+            print(
+                "[yt2md] Note: No LLM provider configured (OpenCode CLI not found and GEMINI_API_KEY not set); "
+                "using deterministic local formatting. To enable AI visual/knowledge synthesis, install OpenCode + NVIDIA NIM "
+                "or set GEMINI_API_KEY in .env and pass --llm-provider gemini.",
+                file=sys.stderr,
+            )
+
     should_extract_frames = (
         (args.extract_frames or args.mode == "visual-code")
         and not args.no_frames
@@ -399,7 +419,7 @@ def main(argv: list[str] | None = None) -> int:
 
     vault_index_path = args.vault_index
     if vault_index_path is None and args.vault_preset == "bilig":
-        default_bilig_index = Path("c:/bilig/knowledge/index.md")
+        default_bilig_index = bilig_root / "knowledge" / "index.md"
         if default_bilig_index.is_file():
             vault_index_path = default_bilig_index
     vault_concepts = load_vault_concepts(vault_index_path) if vault_index_path is not None else None
