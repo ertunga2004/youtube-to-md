@@ -22,6 +22,7 @@ from youtube_to_md.analyzer import (
     synthesize_videos_with_gemini,
     synthesize_videos_with_opencode,
 )
+from youtube_to_md.audio_transcribe import DEFAULT_GEMINI_MODEL
 from youtube_to_md.opencode_runner import (
     DEFAULT_SYNTH_MODEL,
     DEFAULT_VLM_MODEL,
@@ -268,8 +269,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--model",
-        default="gemini-4-hydrogen",
-        help="Gemini model when --llm-provider gemini is used (default: gemini-4-hydrogen).",
+        default=DEFAULT_GEMINI_MODEL,
+        help=f"Gemini model when --llm-provider gemini is used (default: {DEFAULT_GEMINI_MODEL}).",
     )
     parser.add_argument(
         "--extract-frames",
@@ -617,6 +618,7 @@ def main(argv: list[str] | None = None) -> int:
                     languages=pref_langs,
                     whisper_language=args.language,
                     cache=cache,
+                    allow_gemini_audio_fallback=(effective_provider == "gemini"),
                 )
                 if args.skip_sponsors and video.sponsor_segments:
                     kept_segs, removed_count = filter_sponsor_segments(

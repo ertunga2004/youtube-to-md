@@ -434,6 +434,7 @@ def fetch_transcript_with_fallback(
     languages: Sequence[str] = ("tr", "en"),
     whisper_language: str | None = None,
     cache: "LocalCache | None" = None,
+    allow_gemini_audio_fallback: bool = False,
 ) -> VideoData:
     """Retrieve transcript using cache and configured backend chain (yt-api -> markitdown -> whisper)."""
     title = metadata.title if metadata else f"YouTube Video {video_id}"
@@ -496,6 +497,7 @@ def fetch_transcript_with_fallback(
                     canonical_url,
                     whisper_model=whisper_model,
                     language=whisper_language,
+                    allow_gemini_fallback=allow_gemini_audio_fallback,
                 )
                 break
         except TranscriptFetchError as exc:

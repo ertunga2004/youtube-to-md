@@ -14,6 +14,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from youtube_to_md.audio_transcribe import (
+    DEFAULT_GEMINI_MODEL,
+    _pick_completed_media_file,
+    gemini_uploaded_file,
+)
 from youtube_to_md.cache import LocalCache, compute_fingerprint
 from youtube_to_md.metadata import _find_yt_dlp_cmd
 from youtube_to_md.opencode_runner import (
@@ -26,6 +31,8 @@ from youtube_to_md.transcript import TranscriptSegment, VideoData
 
 if TYPE_CHECKING:
     from youtube_to_md.frames import ExtractedFrame
+
+PROMPT_VERSION = "v7.1"
 
 
 @dataclass(frozen=True)
@@ -390,10 +397,15 @@ def analyze_video_with_opencode(
     fr_fp = compute_fingerprint(*(f"{f.relative_path}:{f.timestamp_seconds:.1f}" for f in frames))
     why_cleaned = (focus_why or "").strip()
     why_fp = compute_fingerprint(why_cleaned) if why_cleaned else "none"
+    cfg_fp = compute_fingerprint(
+        PROMPT_VERSION,
+        str(chunk_target_chars),
+        f"{chunk_overlap_seconds:.1f}",
+    )
     focus_block = _focus_lens_block(why_cleaned)
     cache_key = (
         f"opencode_{mode}_{_slug_key(vlm_model)}_{_slug_key(synth_model)}"
-        f"_{lang}_f{len(frames)}_{tx_fp}_{fr_fp}_{why_fp}"
+        f"_{lang}_f{len(frames)}_{tx_fp}_{fr_fp}_{why_fp}_{cfg_fp}"
     )
     if cache is not None:
         cached = cache.get_json(video.video_id, cache_key)
@@ -420,7 +432,7 @@ def analyze_video_with_opencode(
 
         for pos, (batch_offset, batch) in enumerate(batches):
             batch_cache_key = (
-                f"vlm_batch_{_slug_key(vlm_model)}_{lang}_{batch_offset}_{len(batch)}_{fr_fp}_{why_fp}_{grid_tag}"
+                f"vlm_batch_{_slug_key(vlm_model)}_{lang}_{batch_offset}_{len(batch)}_{fr_fp}_{why_fp}_{grid_tag}_{PROMPT_VERSION}"
             )
             cached_batch = cache.get_json(video.video_id, batch_cache_key) if cache else None
             if cached_batch and cached_batch.get("text"):
@@ -581,7 +593,7 @@ def analyze_video_with_opencode(
             chunk_jobs.append((idx, c_start, c_end, c_segs, c_frames, c_visual))
 
         synth_t0 = time.monotonic()
-        chunk_results: dict[int, tuple[str, list[str], str]] = {}
+        chunk_results: dict[int, tuple[str, list[str], str, bool]] = {}
 
         def _run_chunk(
             idx: int,
@@ -590,9 +602,10 @@ def analyze_video_with_opencode(
             c_segs: list[TranscriptSegment],
             c_frames: list[ExtractedFrame],
             c_visual: str,
-        ) -> tuple[int, str, list[str], str]:
+        ) -> tuple[int, str, list[str], str, bool]:
             c_tx = _build_transcript_context(c_segs, max_chars=max(chunk_target_chars + 4000, 60000))
             c_fp = compute_fingerprint(
+                PROMPT_VERSION,
                 mode,
                 synth_model,
                 lang,
@@ -610,6 +623,7 @@ def analyze_video_with_opencode(
                         str(cached_c["markdown_body"]),
                         [str(t) for t in cached_c.get("semantic_tags", [])],
                         str(cached_c.get("model_used", synth_model)),
+                        False,
                     )
 
             lo = 0.0 if idx == 0 else c_start
@@ -659,6 +673,7 @@ def analyze_video_with_opencode(
             )
 
             used_m = synth_model
+            chunk_fallback = False
             try:
                 raw_c = run_opencode_prompt(
                     prompt=chunk_prompt,
@@ -678,8 +693,9 @@ def analyze_video_with_opencode(
                         if lang.startswith("tr")
                         else f"### {idx + 1}. [Section summary unavailable: {_format_ts(c_start)}–{_format_ts(c_end)}]"
                     )
-                    return idx, f"{fallback_heading}\n\n_Error: {first_exc}_", [], used_m
+                    return idx, f"{fallback_heading}\n\n_Error: {first_exc}_", [], used_m, False
                 used_m = vlm_model
+                chunk_fallback = True
                 try:
                     raw_c = run_opencode_prompt(
                         prompt=chunk_prompt,
@@ -698,23 +714,23 @@ def analyze_video_with_opencode(
                         if lang.startswith("tr")
                         else f"### {idx + 1}. [Section summary unavailable: {_format_ts(c_start)}–{_format_ts(c_end)}]"
                     )
-                    return idx, f"{fallback_heading}\n\n_Error: {second_exc}_", [], used_m
+                    return idx, f"{fallback_heading}\n\n_Error: {second_exc}_", [], used_m, False
 
             c_md, _c_hints, c_tags = _parse_analysis_tail_json(raw_c)
-            if cache is not None and c_md:
+            if cache is not None and c_md and not chunk_fallback:
                 cache.set_json(
                     video.video_id,
                     c_cache_key,
                     {"markdown_body": c_md, "semantic_tags": c_tags, "model_used": used_m},
                 )
-            return idx, c_md, c_tags, used_m
+            return idx, c_md, c_tags, used_m, chunk_fallback
 
         chunk_workers = min(2, len(chunk_jobs))
         with ThreadPoolExecutor(max_workers=chunk_workers) as pool:
             futures = [pool.submit(_run_chunk, *job) for job in chunk_jobs]
             for fut in as_completed(futures):
-                c_idx, c_md, c_tags, c_model = fut.result()
-                chunk_results[c_idx] = (c_md, c_tags, c_model)
+                c_idx, c_md, c_tags, c_model, c_fb = fut.result()
+                chunk_results[c_idx] = (c_md, c_tags, c_model, c_fb)
 
         if progress:
             print(
@@ -726,6 +742,7 @@ def analyze_video_with_opencode(
         md_body = _renumber_markdown_subsections(ordered_mds)
         tags: list[str] = []
         used_models: list[str] = []
+        used_fallback = False
         for i in range(len(chunks)):
             if i not in chunk_results:
                 continue
@@ -737,7 +754,9 @@ def analyze_video_with_opencode(
             m_name = chunk_results[i][2]
             if m_name and m_name not in used_models:
                 used_models.append(m_name)
-        used_synth = used_models[0] if used_models else synth_model
+            if chunk_results[i][3]:
+                used_fallback = True
+        used_synth = ", ".join(used_models) if used_models else synth_model
     else:
         transcript_ctx = _build_transcript_context(video.segments, max_chars=80000)
         chapters_ctx = _build_chapters_context(video)
@@ -776,6 +795,7 @@ def analyze_video_with_opencode(
         )
 
         used_synth = synth_model
+        used_fallback = False
         synth_t0 = time.monotonic()
         try:
             raw_output = run_opencode_prompt(
@@ -788,6 +808,7 @@ def analyze_video_with_opencode(
             if used_synth == vlm_model:
                 raise
             used_synth = vlm_model
+            used_fallback = True
             raw_output = run_opencode_prompt(
                 prompt=synth_prompt,
                 model=used_synth,
@@ -808,7 +829,7 @@ def analyze_video_with_opencode(
         model_used=model_label,
         semantic_tags=tags,
     )
-    if cache is not None:
+    if cache is not None and not used_fallback:
         cache.set_json(video.video_id, cache_key, result)
     return result
 
@@ -934,31 +955,30 @@ def _analyze_via_file_upload(
         proc = subprocess.run(dl_cmd, capture_output=True, text=True, timeout=300, check=False)
         if proc.returncode != 0:
             raise RuntimeError(f"Video download fallback failed: {proc.stderr.strip()}")
-        files = [p for p in tmp_path.iterdir() if p.is_file()]
-        if not files:
+        media_file = _pick_completed_media_file(tmp_path)
+        if media_file is None:
             raise RuntimeError("No video file produced by yt-dlp.")
 
-        uploaded = client.files.upload(file=str(files[0]))
-        while not uploaded.state or uploaded.state.name != "ACTIVE":
-            if uploaded.state and uploaded.state.name == "FAILED":
-                raise RuntimeError("Gemini Files API video processing failed.")
-            time.sleep(5)
-            uploaded = client.files.get(name=uploaded.name)
-
-        interaction = client.interactions.create(
-            model=model,
-            input=[
-                {"type": "text", "text": prompt},
-                {"type": "video", "uri": uploaded.uri, "mime_type": uploaded.mime_type},
-            ],
-        )
-        return (getattr(interaction, "output_text", None) or "").strip()
+        with gemini_uploaded_file(
+            client,
+            media_file,
+            poll_interval=5.0,
+            timeout_seconds=300.0,
+        ) as uploaded:
+            interaction = client.interactions.create(
+                model=model,
+                input=[
+                    {"type": "text", "text": prompt},
+                    {"type": "video", "uri": uploaded.uri, "mime_type": uploaded.mime_type},
+                ],
+            )
+            return (getattr(interaction, "output_text", None) or "").strip()
 
 
 def analyze_video_with_gemini(
     video: VideoData,
     mode: str = "knowledge",
-    model: str = "gemini-4-hydrogen",
+    model: str = DEFAULT_GEMINI_MODEL,
     cache: LocalCache | None = None,
     download_fallback: bool = False,
     output_language: str | None = None,
@@ -971,8 +991,12 @@ def analyze_video_with_gemini(
     lang = detect_primary_language(video, output_language)
     why_cleaned = (focus_why or "").strip()
     why_fp = compute_fingerprint(why_cleaned) if why_cleaned else "none"
+    tx_fp = compute_fingerprint(
+        PROMPT_VERSION,
+        *(f"{s.start_seconds:.2f}:{s.text}" for s in video.segments),
+    )
     focus_block = _focus_lens_block(why_cleaned)
-    cache_key = f"analysis_{mode}_{model}_{lang}_{why_fp}"
+    cache_key = f"analysis_{mode}_{model}_{lang}_{why_fp}_{tx_fp}"
     if cache is not None:
         cached = cache.get_json(video.video_id, cache_key)
         if cached and cached.get("markdown_body"):
@@ -1093,7 +1117,7 @@ def analyze_video_with_gemini(
 def synthesize_videos_with_gemini(
     videos: list[VideoData],
     analyses: dict[str, AnalysisResult],
-    model: str = "gemini-4-hydrogen",
+    model: str = DEFAULT_GEMINI_MODEL,
     output_language: str | None = None,
     cache: LocalCache | None = None,
 ) -> str | None:

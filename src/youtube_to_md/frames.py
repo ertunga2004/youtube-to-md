@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
 import shutil
 import subprocess
@@ -11,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from youtube_to_md.analyzer import KeyframeHint
+from youtube_to_md.audio_transcribe import _pick_completed_media_file
 from youtube_to_md.metadata import SponsorSegment, _find_yt_dlp_cmd
 from youtube_to_md.transcript import VideoData
 
@@ -653,6 +656,20 @@ def extract_video_frames(
 
     assets_dir = out_dir / "assets" / video.video_id
     assets_dir.mkdir(parents=True, exist_ok=True)
+    effective_width = max(320, int(frame_width))
+    meta_path = assets_dir / ".frame_meta.json"
+    recorded_width: int | None = None
+    if meta_path.is_file():
+        try:
+            meta_obj = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(meta_obj, dict) and meta_obj.get("frame_width") is not None:
+                recorded_width = int(meta_obj["frame_width"])
+        except (OSError, ValueError, TypeError):
+            recorded_width = None
+    width_changed = (
+        (recorded_width is not None and recorded_width != effective_width)
+        or (recorded_width is None and effective_width != 1280)
+    )
 
     frame_map: dict[str, ExtractedFrame] = {}
     missing_targets: list[KeyframeHint] = []
@@ -660,7 +677,7 @@ def extract_video_frames(
         fname = _frame_filename(hint.timestamp_seconds)
         dest = assets_dir / fname
         rel = f"assets/{video.video_id}/{fname}"
-        if not force and dest.is_file() and dest.stat().st_size > 0:
+        if not force and not width_changed and dest.is_file() and dest.stat().st_size > 0:
             frame_map[rel] = ExtractedFrame(
                 timestamp_seconds=hint.timestamp_seconds,
                 caption=hint.caption,
@@ -668,6 +685,17 @@ def extract_video_frames(
             )
         else:
             missing_targets.append(hint)
+
+    def _record_frame_width_meta() -> None:
+        tmp_meta = assets_dir / ".frame_meta.json.tmp"
+        try:
+            tmp_meta.write_text(
+                json.dumps({"frame_width": effective_width}),
+                encoding="utf-8",
+            )
+            os.replace(tmp_meta, meta_path)
+        except OSError:
+            pass
 
     if not missing_targets:
         ordered = _order_frames_by_targets(targets, frame_map)
@@ -698,6 +726,8 @@ def extract_video_frames(
         )
         for frame in local_frames:
             frame_map[frame.relative_path] = frame
+        if local_frames:
+            _record_frame_width_meta()
         ordered = _order_frames_by_targets(targets, frame_map)
         if dedup:
             return deduplicate_frames(
@@ -760,11 +790,11 @@ def extract_video_frames(
                 check=False,
             )
             if dl_proc.returncode == 0:
-                video_files = [p for p in tmp_path.iterdir() if p.is_file()]
-                if video_files:
+                media_file = _pick_completed_media_file(tmp_path)
+                if media_file is not None:
                     fb_frames = _extract_from_input(
                         ffmpeg_exe,
-                        str(video_files[0]),
+                        str(media_file),
                         still_missing,
                         assets_dir,
                         video.video_id,
@@ -773,6 +803,12 @@ def extract_video_frames(
                     )
                     for frame in fb_frames:
                         frame_map[frame.relative_path] = frame
+
+    if fast_frames or any(
+        f"assets/{video.video_id}/{_frame_filename(h.timestamp_seconds)}" in frame_map
+        for h in missing_targets
+    ):
+        _record_frame_width_meta()
 
     ordered = _order_frames_by_targets(targets, frame_map)
     if dedup:

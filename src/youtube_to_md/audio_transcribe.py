@@ -10,11 +10,58 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from youtube_to_md.metadata import _find_yt_dlp_cmd
 from youtube_to_md.transcript import TranscriptFetchError, TranscriptSegment
+
+DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
+_INCOMPLETE_DOWNLOAD_SUFFIXES = (".part", ".ytdl", ".tmp", ".temp")
+
+
+def _pick_completed_media_file(directory: Path) -> Path | None:
+    """Return the largest completed downloaded media file, ignoring partial temp artifacts."""
+    candidates = [
+        p
+        for p in directory.iterdir()
+        if p.is_file() and p.suffix.lower() not in _INCOMPLETE_DOWNLOAD_SUFFIXES
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda p: p.stat().st_size)
+
+
+@contextmanager
+def gemini_uploaded_file(
+    client: Any,
+    file_path: Path,
+    poll_interval: float = 3.0,
+    timeout_seconds: float = 180.0,
+) -> Iterator[Any]:
+    """Upload a local media file to Gemini Files API, poll until ACTIVE with timeout, and always delete."""
+    uploaded = client.files.upload(file=str(file_path))
+    try:
+        deadline = time.monotonic() + max(1.0, timeout_seconds)
+        while not getattr(uploaded, "state", None) or uploaded.state.name != "ACTIVE":
+            if getattr(uploaded, "state", None) and uploaded.state.name == "FAILED":
+                raise RuntimeError("Gemini Files API media processing failed.")
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Gemini Files API media processing timed out after {timeout_seconds:.0f}s."
+                )
+            time.sleep(poll_interval)
+            uploaded = client.files.get(name=uploaded.name)
+        yield uploaded
+    finally:
+        file_name = getattr(uploaded, "name", None)
+        if file_name:
+            try:
+                client.files.delete(name=file_name)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def download_audio(canonical_url: str, target_dir: Path) -> Path:
@@ -49,10 +96,10 @@ def download_audio(canonical_url: str, target_dir: Path) -> Path:
         err = proc.stderr.strip() or f"exit code {proc.returncode}"
         raise TranscriptFetchError(f"Audio download failed: {err}")
 
-    files = [p for p in target_dir.iterdir() if p.is_file()]
-    if not files:
+    selected = _pick_completed_media_file(target_dir)
+    if selected is None:
         raise TranscriptFetchError("yt-dlp completed but no audio file was produced.")
-    return files[0]
+    return selected
 
 
 def _decode_audio_with_ffmpeg(audio_path: Path) -> Any:
@@ -141,7 +188,8 @@ def _collect_whisper_segments(raw_segments: Any) -> list[TranscriptSegment]:
 
 def transcribe_audio_with_gemini(
     audio_path: Path,
-    model_name: str = "gemini-4-hydrogen",
+    model_name: str = DEFAULT_GEMINI_MODEL,
+    timeout_seconds: float = 180.0,
 ) -> list[TranscriptSegment]:
     """Fallback: upload audio via Gemini Files API and extract timestamped transcript."""
     if not os.environ.get("GEMINI_API_KEY"):
@@ -154,25 +202,27 @@ def transcribe_audio_with_gemini(
         ) from exc
 
     client = genai.Client()
-    uploaded = client.files.upload(file=str(audio_path))
-    while not uploaded.state or uploaded.state.name != "ACTIVE":
-        if uploaded.state and uploaded.state.name == "FAILED":
-            raise TranscriptFetchError("Gemini audio file processing failed.")
-        time.sleep(3)
-        uploaded = client.files.get(name=uploaded.name)
-
     prompt = (
         "Transcribe the entire spoken audio verbatim in its original language. "
         "Return ONLY a JSON array of objects with keys: "
         '"start_seconds" (number), "duration_seconds" (number), "text" (string).'
     )
-    interaction = client.interactions.create(
-        model=model_name,
-        input=[
-            {"type": "text", "text": prompt},
-            {"type": "audio", "uri": uploaded.uri, "mime_type": uploaded.mime_type},
-        ],
-    )
+    try:
+        with gemini_uploaded_file(
+            client,
+            audio_path,
+            poll_interval=3.0,
+            timeout_seconds=timeout_seconds,
+        ) as uploaded:
+            interaction = client.interactions.create(
+                model=model_name,
+                input=[
+                    {"type": "text", "text": prompt},
+                    {"type": "audio", "uri": uploaded.uri, "mime_type": uploaded.mime_type},
+                ],
+            )
+    except (TimeoutError, RuntimeError) as exc:
+        raise TranscriptFetchError(f"Gemini audio transcription failed: {exc}") from exc
     raw_text = (interaction.output_text or "").strip()
     match = re.search(r"\[.*\]", raw_text, flags=re.DOTALL)
     if not match:
@@ -197,9 +247,10 @@ def fetch_audio_transcript(
     canonical_url: str,
     whisper_model: str = "small",
     language: str | None = None,
-    gemini_model: str = "gemini-4-hydrogen",
+    gemini_model: str = DEFAULT_GEMINI_MODEL,
+    allow_gemini_fallback: bool = False,
 ) -> tuple[list[TranscriptSegment], str]:
-    """Download audio and transcribe via faster-whisper, falling back to Gemini if available."""
+    """Download audio and transcribe via faster-whisper, falling back to Gemini only when explicitly enabled."""
     with tempfile.TemporaryDirectory(prefix="yt2md_audio_") as tmp:
         audio_path = download_audio(canonical_url, Path(tmp))
         try:
@@ -208,7 +259,7 @@ def fetch_audio_transcript(
             )
             return segs, f"faster-whisper:{whisper_model}"
         except TranscriptFetchError as whisper_exc:
-            if os.environ.get("GEMINI_API_KEY"):
+            if allow_gemini_fallback and os.environ.get("GEMINI_API_KEY"):
                 segs = transcribe_audio_with_gemini(audio_path, model_name=gemini_model)
                 return segs, f"gemini-audio:{gemini_model}"
             raise whisper_exc
